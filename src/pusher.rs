@@ -385,8 +385,8 @@ mod tests {
         let picture = Picture::import(&file).unwrap();
         std::fs::remove_file(&file).unwrap();
         let mut theme = crate::built_in_themes().remove(0);
-        theme.widgets.show_ram = true;
-        theme.widgets.show_clock = true;
+        let all = crate::layout::Classic { ram: true, clock: true, ..Default::default() };
+        theme.items = all.items();
         theme.image = Some(BackImage::new(Arc::new(picture)));
         let p = Pusher::new(Sensors::start());
         p.set_scene(&theme, &AppConfig::default());

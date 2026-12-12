@@ -1,5 +1,7 @@
 // DisplayPush: shows live PC stats on a small round USB screen.
 
+mod editor;
+mod layout;
 mod panel;
 mod picture;
 mod pusher;
@@ -9,12 +11,13 @@ mod serial;
 mod settings;
 mod speed;
 
-use std::f32::consts::TAU;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
 use std::sync::Arc;
 
 use eframe::egui;
+use editor::EditDraft;
+use layout::{Classic, Item};
 use picture::{BackImage, Picture};
 use egui::{
     Align, Color32, ColorImage, Event, FontId, Frame,
@@ -22,12 +25,6 @@ use egui::{
 };
 
 const BRIGHTNESS_DEFAULT: u8 = 200;
-// The usage gauge, as fractions of the screen width. It sweeps three quarters
-// of a circle and leaves the gap at the bottom for the temperature.
-const GAUGE_RADIUS: f32 = 0.395;
-const GAUGE_THICKNESS: f32 = 0.05;
-const GAUGE_START: f32 = TAU * 3.0 / 8.0;
-const GAUGE_SWEEP: f32 = TAU * 3.0 / 4.0;
 // Starting colors for a new theme.
 const NEW_THEME_BACK: Color32 = Color32::from_rgb(0x10, 0x18, 0x20);
 const NEW_THEME_FRONT: Color32 = Color32::from_rgb(0xff, 0xb3, 0x47);
@@ -39,6 +36,7 @@ const ACCENT: Color32 = Color32::from_rgb(0x2e, 0xc1, 0xff);
 const ACCENT_DIM: Color32 = Color32::from_rgb(0x1a, 0x6c, 0x92);
 const TEXT: Color32 = Color32::from_rgb(0xe6, 0xef, 0xf7);
 const TEXT_DIM: Color32 = Color32::from_rgb(0x8b, 0x9a, 0xaf);
+const ERROR: Color32 = Color32::from_rgb(220, 90, 90);
 const DIVIDER: Color32 = Color32::from_rgb(0x1c, 0x28, 0x3c);
 
 #[derive(Copy, Clone, PartialEq, Eq)]
@@ -51,119 +49,26 @@ enum Page {
     About,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 struct ThemeEntry {
     name: String,
     front: Color32,
     back: Color32,
     /// Drawn over the background color.
     image: Option<BackImage>,
-    widgets: ThemeWidgets,
+    /// Bottom layer first.
+    items: Vec<Item>,
     custom: bool,
 }
 
-#[derive(Clone)]
-struct ThemeWidgets {
-    show_cpu_arc: bool,
-    show_percent: bool,
-    show_clock: bool,
-    show_temp: bool,
-    show_ram: bool,
-    show_ticks: bool,
-    label: String,
-}
-
-impl Default for ThemeWidgets {
-    fn default() -> Self {
-        Self {
-            show_cpu_arc: true,
-            show_percent: true,
-            show_clock: false,
-            show_temp: true,
-            show_ram: false,
-            show_ticks: true,
-            label: String::from("CPU"),
-        }
-    }
-}
-
-struct EditDraft {
-    editing_index: Option<usize>, // index into custom_themes, or None for new
-    name: String,
-    back: Color32,
-    front: Color32,
-    image: Option<BackImage>,
-    /// A picture being chosen and read in the background.
-    picking: Option<Receiver<Result<Picture, String>>>,
-    picture_error: Option<String>,
-    widgets: ThemeWidgets,
-}
-
-impl EditDraft {
-    fn new_blank() -> Self {
-        Self {
-            editing_index: None,
-            name: String::from("My Theme"),
-            back: NEW_THEME_BACK,
-            front: NEW_THEME_FRONT,
-            image: None,
-            picking: None,
-            picture_error: None,
-            widgets: ThemeWidgets::default(),
-        }
-    }
-    fn from_theme(index: usize, t: &ThemeEntry) -> Self {
-        Self {
-            editing_index: Some(index),
-            name: t.name.clone(),
-            back: t.back,
-            front: t.front,
-            image: t.image.clone(),
-            picking: None,
-            picture_error: None,
-            widgets: t.widgets.clone(),
-        }
-    }
-    fn to_theme(&self) -> ThemeEntry {
-        ThemeEntry {
-            name: self.name.clone(),
-            front: self.front,
-            back: self.back,
-            image: self.image.clone(),
-            widgets: self.widgets.clone(),
-            custom: true,
-        }
-    }
-
-    /// Reads `path`, or asks for a file first.
-    fn choose_picture(&mut self, path: Option<PathBuf>) {
-        let (tx, rx) = channel();
-        self.picking = Some(rx);
-        self.picture_error = None;
-        std::thread::spawn(move || {
-            let chosen = path.or_else(|| {
-                rfd::FileDialog::new()
-                    .set_title("Choose a picture")
-                    .add_filter("Pictures (PNG, JPG)", &["png", "jpg", "jpeg"])
-                    .pick_file()
-            });
-            // No answer means the user canceled.
-            if let Some(path) = chosen {
-                let _ = tx.send(Picture::import(&path));
-            }
+impl ThemeEntry {
+    /// The background picture and any used as items.
+    fn pictures(&self) -> impl Iterator<Item = &Arc<Picture>> {
+        let items = self.items.iter().filter_map(|i| match &i.kind {
+            layout::Kind::Image(picture) => Some(picture),
+            _ => None,
         });
-    }
-
-    /// Takes the chosen picture once it has been read.
-    fn check_picture(&mut self) {
-        let Some(rx) = &self.picking else { return };
-        match rx.try_recv() {
-            Ok(Ok(picture)) => self.image = Some(BackImage::new(Arc::new(picture))),
-            Ok(Err(e)) => self.picture_error = Some(e),
-            Err(TryRecvError::Disconnected) => {}
-            Err(TryRecvError::Empty) => return,
-        }
-        self.picking = None;
+        self.image.iter().map(|i| &i.picture).chain(items)
     }
 }
 
@@ -209,6 +114,8 @@ struct App {
     themes: Vec<ThemeEntry>,
     custom_themes: Vec<ThemeEntry>,
     draft: EditDraft,
+    /// The user's own theme waiting for a yes or no to being deleted.
+    deleting: Option<usize>,
     user_themes_path: PathBuf,
     saver: settings::Saver,
     /// Why the last save failed, if it did.
@@ -257,6 +164,7 @@ impl App {
             themes,
             custom_themes,
             draft: EditDraft::new_blank(),
+            deleting: None,
             user_themes_path,
             saver,
             save_error: load_error.or(copy_error),
@@ -297,9 +205,10 @@ impl App {
     fn save_themes(&mut self, replaced: Option<ThemeEntry>) {
         let folder = picture::folder_for(&self.user_themes_path);
         let mut result = panel::save_list(&self.user_themes_path, &self.custom_themes);
-        if let Some(image) = replaced.and_then(|t| t.image).filter(|_| result.is_ok()) {
-            let file = &image.picture.file;
-            result = picture::remove_if_unused(&folder, file, &self.custom_themes);
+        for old in replaced.iter().flat_map(ThemeEntry::pictures) {
+            if result.is_ok() {
+                result = picture::remove_if_unused(&folder, &old.file, &self.custom_themes);
+            }
         }
         self.note_save("themes", result);
     }
@@ -371,7 +280,7 @@ impl App {
         let kind = path.extension().unwrap_or_default().to_string_lossy().to_lowercase();
         let picture = matches!(kind.as_str(), "png" | "jpg" | "jpeg");
         if picture && self.page == Page::ThemeEditor {
-            self.draft.choose_picture(Some(path));
+            self.draft.drop_picture(path);
         } else if kind == panel::EXTENSION {
             // Don't swap out a theme the user is still deciding about.
             if matches!(self.import, Import::None) {
@@ -427,6 +336,45 @@ impl App {
             self.custom_themes.push(*theme);
         }
         self.save_themes(replaced);
+    }
+
+    fn delete_window(&mut self, ctx: &egui::Context) {
+        let Some(j) = self.deleting.filter(|j| *j < self.custom_themes.len()) else { return };
+        let (mut yes, mut no) = (false, false);
+        egui::Window::new("Delete this theme?")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.label(RichText::new(&self.custom_themes[j].name).size(15.0).strong());
+                let text = "This can't be undone. Export it first if you might want it back.";
+                ui.label(RichText::new(text).color(TEXT_DIM).size(12.0));
+                ui.horizontal(|ui| {
+                    yes = ui.button(RichText::new("Delete").color(ERROR)).clicked();
+                    no = ui.button("Cancel").clicked();
+                });
+            });
+        if yes || no {
+            self.deleting = None;
+        }
+        if !yes {
+            return;
+        }
+        let deleted = self.custom_themes.remove(j);
+        // Keep the same theme selected now that the list has shifted.
+        let removed = self.themes.len() + j;
+        match self.cfg.theme_index.cmp(&removed) {
+            std::cmp::Ordering::Greater => self.cfg.theme_index -= 1,
+            std::cmp::Ordering::Equal => self.cfg.theme_index = 0,
+            std::cmp::Ordering::Less => {}
+        }
+        // The editor may hold a theme from this list, too.
+        self.draft.editing_index = match self.draft.editing_index {
+            Some(i) if i == j => None,
+            Some(i) if i > j => Some(i - 1),
+            other => other,
+        };
+        self.save_themes(Some(deleted));
     }
 
     fn total_themes(&self) -> usize {
@@ -842,7 +790,7 @@ impl App {
     fn page_theme_shop(&mut self, ui: &mut Ui) {
         page_title(ui, "Theme Shop", "Built-in themes and your own.");
         if let Some(e) = &self.save_error {
-            ui.label(RichText::new(e).color(Color32::from_rgb(220, 90, 90)).size(12.0));
+            ui.label(RichText::new(e).color(ERROR).size(12.0));
             ui.add_space(8.0);
         }
         ui.horizontal(|ui| {
@@ -860,7 +808,7 @@ impl App {
             }
             let note = match &self.file_note {
                 Some(Ok(text)) => RichText::new(text).color(ACCENT),
-                Some(Err(text)) => RichText::new(text).color(Color32::from_rgb(220, 90, 90)),
+                Some(Err(text)) => RichText::new(text).color(ERROR),
                 None => return,
             };
             ui.add(egui::Label::new(note.size(12.0)).wrap(true));
@@ -884,6 +832,7 @@ impl App {
         let mut edit: Option<usize> = None;
         let mut delete: Option<usize> = None;
         let mut export: Option<ThemeEntry> = None;
+        let mut copy: Option<ThemeEntry> = None;
         let can_export = self.exporting.is_none();
         egui::ScrollArea::vertical().show(ui, |ui| {
             let mut i = 0;
@@ -929,6 +878,14 @@ impl App {
                                     if ui.add_enabled(can_export, egui::Button::new("Export")).clicked() {
                                         export = Some(t.clone());
                                     }
+                                    if !t.custom
+                                        && ui
+                                            .button("Copy")
+                                            .on_hover_text("Make your own version of this theme")
+                                            .clicked()
+                                    {
+                                        copy = Some(t.clone());
+                                    }
                                     if t.custom {
                                         if ui.button("Edit").clicked() {
                                             edit = Some(*abs_i - built);
@@ -948,6 +905,10 @@ impl App {
                 i += cols;
             }
         });
+        if let Some(t) = copy {
+            self.draft = EditDraft::copy_of(&t);
+            self.page = Page::ThemeEditor;
+        }
         if let Some(t) = export {
             self.export_theme(t);
         }
@@ -958,106 +919,45 @@ impl App {
             self.draft = EditDraft::from_theme(j, &self.custom_themes[j]);
             self.page = Page::ThemeEditor;
         }
-        if let Some(j) = delete {
-            if j < self.custom_themes.len() {
-                let deleted = self.custom_themes.remove(j);
-                // Keep the same theme selected now that the list has shifted.
-                let removed = self.themes.len() + j;
-                match self.cfg.theme_index.cmp(&removed) {
-                    std::cmp::Ordering::Greater => self.cfg.theme_index -= 1,
-                    std::cmp::Ordering::Equal => self.cfg.theme_index = 0,
-                    std::cmp::Ordering::Less => {}
-                }
-                self.save_themes(Some(deleted));
-            }
+        if delete.is_some() {
+            self.deleting = delete;
         }
     }
 
     fn page_theme_editor(&mut self, ui: &mut Ui) {
-        let heading = if self.draft.editing_index.is_some() {
-            "Edit Theme"
-        } else {
-            "New Theme"
-        };
-        page_title(ui, heading, "Pick colors and a picture, choose what to show, save.");
-        let data = self.sensors.read();
-        self.draft.check_picture();
-        let preview_theme = self.draft.to_theme();
-        ui.horizontal_top(|ui| {
-            Frame::none()
-                .fill(PANEL_BG)
-                .rounding(Rounding::same(14.0))
-                .inner_margin(egui::Margin::same(22.0))
-                .show(ui, |ui| { ui.vertical(|ui| {
-                    ui.set_width(380.0);
-                    ui.label(RichText::new("Live preview").size(15.0).color(TEXT));
-                    ui.add_space(8.0);
-                    let preview = draw_round_preview(ui, 320.0, &preview_theme, &self.cfg, &data);
-                    picture_controls(ui, &mut self.draft, preview.rect);
-                }); });
-            ui.add_space(14.0);
-            Frame::none()
-                .fill(PANEL_BG)
-                .rounding(Rounding::same(14.0))
-                .inner_margin(egui::Margin::same(22.0))
-                .show(ui, |ui| { ui.vertical(|ui| {
-                    ui.set_width(420.0);
-                    ui.label(RichText::new("Details").size(15.0).color(TEXT));
-                    ui.add_space(8.0);
-                    ui.label(RichText::new("Name").color(TEXT_DIM).size(12.0));
-                    ui.text_edit_singleline(&mut self.draft.name);
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("Background").color(TEXT_DIM).size(12.0));
-                        color_edit(ui, &mut self.draft.back);
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("Foreground").color(TEXT_DIM).size(12.0));
-                        color_edit(ui, &mut self.draft.front);
-                    });
-                    ui.add_space(10.0);
-                    ui.label(RichText::new("Widgets").color(TEXT_DIM).size(12.0));
-                    ui.checkbox(&mut self.draft.widgets.show_cpu_arc, "CPU usage arc");
-                    ui.checkbox(&mut self.draft.widgets.show_percent, "Percentage number");
-                    ui.checkbox(&mut self.draft.widgets.show_temp, "CPU temperature");
-                    ui.checkbox(&mut self.draft.widgets.show_ram, "RAM usage");
-                    ui.checkbox(&mut self.draft.widgets.show_clock, "Clock");
-                    ui.checkbox(&mut self.draft.widgets.show_ticks, "Dial ticks");
-                    ui.add_space(6.0);
-                    ui.label(RichText::new("Label").color(TEXT_DIM).size(12.0));
-                    ui.text_edit_singleline(&mut self.draft.widgets.label);
-                    ui.add_space(14.0);
-                    ui.horizontal(|ui| {
-                        if ui.button("Save").clicked() {
-                            let new_theme = self.draft.to_theme();
-                            let replaced = match self.draft.editing_index {
-                                Some(i) if i < self.custom_themes.len() => {
-                                    self.cfg.theme_index =
-                                        self.themes.len() + i;
-                                    Some(std::mem::replace(&mut self.custom_themes[i], new_theme))
-                                }
-                                _ => {
-                                    self.custom_themes.push(new_theme);
-                                    self.cfg.theme_index =
-                                        self.total_themes() - 1;
-                                    None
-                                }
-                            };
-                            self.save_themes(replaced);
-                            self.page = Page::ThemeShop;
-                        }
-                        if ui.button("Cancel").clicked() {
-                            self.page = Page::ThemeShop;
-                        }
-                    });
-                }); });
-        });
+        let new = self.draft.editing_index.is_none();
+        let heading = if new { "New Theme" } else { "Edit Theme" };
+        page_title(ui, heading, "Add items, drag them into place, save.");
+        let action = self.draft.show(ui, &mut self.cfg, &self.sensors.read());
+        if let Some(editor::Action::Save) = action {
+            let mut theme = self.draft.theme.clone();
+            if theme.name.trim().is_empty() {
+                theme.name = String::from("My Theme");
+            }
+            let replaced = match self.draft.editing_index {
+                Some(i) if i < self.custom_themes.len() => {
+                    self.cfg.theme_index = self.themes.len() + i;
+                    Some(std::mem::replace(&mut self.custom_themes[i], theme))
+                }
+                _ => {
+                    theme.name = panel::free_name(&theme.name, &self.custom_themes);
+                    self.custom_themes.push(theme);
+                    self.cfg.theme_index = self.total_themes() - 1;
+                    None
+                }
+            };
+            self.save_themes(replaced);
+        }
+        if action.is_some() {
+            self.draft = EditDraft::new_blank();
+            self.page = Page::ThemeShop;
+        }
     }
 
     fn page_settings(&mut self, ui: &mut Ui) {
         page_title(ui, "Settings", "How the screen looks and updates.");
         if let Some(e) = &self.save_error {
-            ui.label(RichText::new(e).color(Color32::from_rgb(220, 90, 90)).size(12.0));
+            ui.label(RichText::new(e).color(ERROR).size(12.0));
             ui.add_space(8.0);
         }
         Frame::none()
@@ -1098,7 +998,10 @@ impl App {
             .show(ui, |ui| {
                 ui.label(RichText::new("Readings").size(14.0).color(TEXT));
                 ui.add_space(8.0);
-                ui.checkbox(&mut self.cfg.fahrenheit, "Use Fahrenheit");
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Temperature").color(TEXT_DIM).size(12.0));
+                    unit_picker(ui, &mut self.cfg.fahrenheit);
+                });
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("Extra delay between updates").color(TEXT_DIM).size(12.0));
                     ui.add(egui::Slider::new(&mut self.cfg.extra_delay_ms, 0..=5000).suffix(" ms"));
@@ -1201,6 +1104,7 @@ impl eframe::App for App {
 
         self.check_files(ctx);
         self.import_window(ctx);
+        self.delete_window(ctx);
         ctx.request_repaint();
 
         if let Some(shot) = self.screenshot.as_mut() {
@@ -1267,12 +1171,10 @@ fn page_title(ui: &mut Ui, title: &str, subtitle: &str) {
     ui.add_space(14.0);
 }
 
-/// A rounded reading with its unit, or "--" when there isn't one.
-fn whole(value: Option<f32>, unit: &str) -> String {
-    match value {
-        Some(v) => format!("{v:.0}{unit}"),
-        None => format!("--{unit}"),
-    }
+/// °C or °F, for the whole app.
+fn unit_picker(ui: &mut Ui, fahrenheit: &mut bool) {
+    ui.selectable_value(fahrenheit, false, "°C");
+    ui.selectable_value(fahrenheit, true, "°F");
 }
 
 fn draw_round_preview(
@@ -1283,202 +1185,27 @@ fn draw_round_preview(
     data: &sensors::Readings,
 ) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
-    let painter = ui.painter_at(rect);
-    let center = rect.center();
-    let radius = size * 0.5;
-    draw_back(&painter, center, radius, theme);
-    painter.circle_stroke(
-        center,
-        radius - 1.0,
-        Stroke::new(2.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 20)),
-    );
-    // bezel highlight
-    painter.circle_stroke(
-        center,
-        radius - 4.0,
-        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(0, 0, 0, 60)),
-    );
-
-    // Dial ticks
-    if theme.widgets.show_ticks {
-        for i in 0..60 {
-            let a = i as f32 / 60.0 * TAU - TAU / 4.0;
-            let (sa, ca) = a.sin_cos();
-            let r1 = radius - 10.0;
-            let r2 = radius - if i % 5 == 0 { 18.0 } else { 14.0 };
-            let p1 = center + Vec2::new(ca, sa) * r1;
-            let p2 = center + Vec2::new(ca, sa) * r2;
-            let c = if i % 5 == 0 { theme.front } else {
-                Color32::from_rgba_unmultiplied(theme.front.r(), theme.front.g(), theme.front.b(), 120)
-            };
-            painter.line_segment([p1, p2], Stroke::new(if i % 5 == 0 { 1.6_f32 } else { 1.0 }, c));
-        }
-    }
-
-    if theme.widgets.show_cpu_arc {
-        draw_gauge(&painter, center, size, data.cpu, theme);
-    }
-
-    if theme.widgets.show_percent {
-        painter.text(
-            center - Vec2::new(0.0, size * 0.04),
-            egui::Align2::CENTER_CENTER,
-            whole(data.cpu, "%"),
-            FontId::proportional(size * 0.18),
-            theme.front,
-        );
-        painter.text(
-            center + Vec2::new(0.0, size * 0.1),
-            egui::Align2::CENTER_CENTER,
-            &theme.widgets.label,
-            FontId::proportional(size * 0.07),
-            Color32::from_rgba_unmultiplied(theme.front.r(), theme.front.g(), theme.front.b(), 180),
-        );
-    } else if !theme.widgets.label.is_empty() {
-        painter.text(
-            center,
-            egui::Align2::CENTER_CENTER,
-            &theme.widgets.label,
-            FontId::proportional(size * 0.1),
-            theme.front,
-        );
-    }
-
-    if theme.widgets.show_ram {
-        painter.text(
-            center + Vec2::new(0.0, size * 0.19),
-            egui::Align2::CENTER_CENTER,
-            format!("RAM {}", whole(data.ram, "%")),
-            FontId::proportional(size * 0.065),
-            Color32::from_rgba_unmultiplied(theme.front.r(), theme.front.g(), theme.front.b(), 200),
-        );
-    }
-
-    if theme.widgets.show_temp {
-        let temp = if cfg.fahrenheit {
-            whole(data.cpu_temp_c.map(|c| c * 1.8 + 32.0), "°F")
-        } else {
-            whole(data.cpu_temp_c, "°C")
-        };
-        painter.text(
-            center + Vec2::new(0.0, size * 0.33),
-            egui::Align2::CENTER_CENTER,
-            temp,
-            FontId::proportional(size * 0.065),
-            Color32::from_rgba_unmultiplied(theme.front.r(), theme.front.g(), theme.front.b(), 200),
-        );
-    }
-
-    if theme.widgets.show_clock {
-        painter.text(
-            center - Vec2::new(0.0, size * 0.21),
-            egui::Align2::CENTER_CENTER,
-            chrono::Local::now().format("%H:%M").to_string(),
-            FontId::proportional(size * 0.09),
-            Color32::from_rgba_unmultiplied(theme.front.r(), theme.front.g(), theme.front.b(), 220),
-        );
-    }
-
-    // Dim overlay to suggest brightness
-    let a = 255 - cfg.brightness;
-    if a > 0 {
-        painter.circle_filled(
-            center,
-            radius - 1.0,
-            Color32::from_rgba_unmultiplied(0, 0, 0, a / 2),
-        );
-    }
+    draw_round(&ui.painter_at(rect), rect, theme, cfg, data);
     resp
 }
 
-/// The background color, with the theme's picture over it.
-fn draw_back(painter: &egui::Painter, center: Pos2, radius: f32, theme: &ThemeEntry) {
-    let Some(texture) = picture::texture(painter.ctx(), theme) else {
-        painter.circle_filled(center, radius, theme.back);
-        return;
-    };
-    let square = Rect::from_center_size(center, Vec2::splat(radius * 2.0));
-    let mut shape =
-        egui::epaint::RectShape::filled(square, Rounding::same(radius), Color32::WHITE);
-    shape.fill_texture_id = texture;
-    shape.uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
-    painter.add(shape);
-}
-
-/// Choosing and placing the picture, under the editor's preview.
-fn picture_controls(ui: &mut Ui, draft: &mut EditDraft, preview: Rect) {
-    ui.add_space(8.0);
-    ui.horizontal(|ui| {
-        let label = match (&draft.picking, &draft.image) {
-            (Some(_), _) => "Choosing…",
-            (None, Some(_)) => "Change picture…",
-            (None, None) => "Choose picture…",
-        };
-        if ui.add_enabled(draft.picking.is_none(), egui::Button::new(label)).clicked() {
-            draft.choose_picture(None);
-        }
-        if draft.image.is_some() && ui.button("Remove").clicked() {
-            draft.image = None;
-        }
-    });
-    if let Some(e) = &draft.picture_error {
-        let text = RichText::new(e).color(Color32::from_rgb(220, 90, 90)).size(12.0);
-        ui.add(egui::Label::new(text).wrap(true));
+/// The theme as the round screen shows it: nothing outside the circle.
+fn draw_round(
+    painter: &egui::Painter,
+    square: Rect,
+    theme: &ThemeEntry,
+    cfg: &AppConfig,
+    data: &sensors::Readings,
+) {
+    layout::draw_theme(painter, square, theme, cfg.fahrenheit, data);
+    let (center, width) = (square.center(), square.width());
+    painter.circle_stroke(center, width * 0.605, Stroke::new(width * 0.21, PANEL_BG));
+    // Dim overlay to suggest brightness
+    let a = 255 - cfg.brightness;
+    if a > 0 {
+        let shade = Color32::from_rgba_unmultiplied(0, 0, 0, a / 2);
+        painter.circle_filled(center, width / 2.0 - 1.0, shade);
     }
-    let Some(image) = &mut draft.image else {
-        ui.label(RichText::new("PNG or JPG, shown behind the readings. You can also drop one here.").color(TEXT_DIM).size(11.0));
-        return;
-    };
-    if image.picture.is_missing() {
-        let text = "This theme's picture file is missing or damaged. Choose it again or remove it.";
-        let text = RichText::new(text).color(Color32::from_rgb(220, 90, 90)).size(12.0);
-        ui.add(egui::Label::new(text).wrap(true));
-        return;
-    }
-    let drag = ui
-        .interact(preview, ui.id().with("move_picture"), Sense::drag())
-        .on_hover_cursor(egui::CursorIcon::Move);
-    let moved = drag.drag_delta() / preview.width();
-    let limit = picture::MAX_OFFSET;
-    image.x = (image.x + moved.x).clamp(-limit, limit);
-    image.y = (image.y + moved.y).clamp(-limit, limit);
-
-    egui::Grid::new("picture_grid").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
-        let name = |ui: &mut Ui, text: &str| {
-            ui.label(RichText::new(text).color(TEXT_DIM).size(12.0));
-        };
-        name(ui, "Zoom");
-        ui.add(
-            egui::Slider::new(&mut image.zoom, picture::ZOOM_RANGE)
-                .logarithmic(true)
-                .fixed_decimals(2)
-                .suffix("×"),
-        );
-        ui.end_row();
-        name(ui, "Rotate");
-        ui.horizontal(|ui| {
-            ui.add(egui::Slider::new(&mut image.rotate, -180.0..=180.0).fixed_decimals(0).suffix("°"));
-            if ui.button("Turn 90°").clicked() {
-                image.rotate = quarter_turn(image.rotate);
-            }
-        });
-        ui.end_row();
-        name(ui, "Darken");
-        ui.horizontal(|ui| {
-            ui.add(egui::Slider::new(&mut image.darken, 0..=picture::MAX_DARKEN).suffix("%"));
-            if ui.button("Reset").on_hover_text("Back to filling the screen, centered").clicked() {
-                *image = BackImage::new(image.picture.clone());
-            }
-        });
-        ui.end_row();
-    });
-    ui.label(RichText::new("Drag the picture in the preview to move it.").color(TEXT_DIM).size(11.0));
-}
-
-/// A quarter turn clockwise, kept within -180 to 180.
-fn quarter_turn(degrees: f32) -> f32 {
-    let turned = degrees + 90.0;
-    if turned > 180.0 { turned - 360.0 } else { turned }
 }
 
 fn draw_theme_chip(
@@ -1512,17 +1239,7 @@ fn draw_theme_chip(
         Pos2::new(rect.center().x, rect.min.y + pad + size / 2.0),
         Vec2::splat(size),
     );
-    let center = inner_rect.center();
-    let r = size * 0.5 - 2.0;
-    draw_back(&painter, center, r, theme);
-    draw_gauge(&painter, center, r * 2.0, data.cpu, theme);
-    painter.text(
-        center,
-        egui::Align2::CENTER_CENTER,
-        whole(data.cpu, ""),
-        FontId::proportional(size * 0.22),
-        theme.front,
-    );
+    draw_round(&ui.painter_at(inner_rect), inner_rect, theme, cfg, data);
     painter.text(
         Pos2::new(rect.center().x, rect.max.y - 10.0),
         egui::Align2::CENTER_CENTER,
@@ -1530,43 +1247,7 @@ fn draw_theme_chip(
         FontId::proportional(11.0),
         if selected { TEXT } else { TEXT_DIM },
     );
-    // brightness overlay
-    let a = 255 - cfg.brightness;
-    if a > 0 {
-        painter.circle_filled(center, r, Color32::from_rgba_unmultiplied(0, 0, 0, a / 3));
-    }
     resp
-}
-
-/// A three-quarter ring: a dim track with the usage drawn over it.
-fn draw_gauge(
-    painter: &egui::Painter,
-    center: Pos2,
-    size: f32,
-    percent: Option<f32>,
-    theme: &ThemeEntry,
-) {
-    let arc = |fraction: f32, color: Color32| {
-        let steps = (fraction * 90.0).ceil().max(1.0) as usize;
-        let points: Vec<Pos2> = (0..=steps)
-            .map(|i| {
-                let angle = GAUGE_START + GAUGE_SWEEP * fraction * i as f32 / steps as f32;
-                center + Vec2::angled(angle) * size * GAUGE_RADIUS
-            })
-            .collect();
-        for end in [points[0], points[steps]] {
-            painter.circle_filled(end, size * GAUGE_THICKNESS * 0.5, color);
-        }
-        painter.add(egui::Shape::line(points, Stroke::new(size * GAUGE_THICKNESS, color)));
-    };
-    // A solid mix rather than see-through, so overlaps don't show.
-    let dim = |front: u8, back: u8| (front as f32 * 0.22 + back as f32 * 0.78) as u8;
-    let (f, b) = (theme.front, theme.back);
-    arc(1.0, Color32::from_rgb(dim(f.r(), b.r()), dim(f.g(), b.g()), dim(f.b(), b.b())));
-    let used = percent.unwrap_or(0.0).clamp(0.0, 100.0) / 100.0;
-    if used > 0.0 {
-        arc(used, theme.front);
-    }
 }
 
 fn built_in_themes() -> Vec<ThemeEntry> {
@@ -1616,7 +1297,7 @@ fn built_in_themes() -> Vec<ThemeEntry> {
             back: palettes[i].0,
             front: palettes[i].1,
             image: None,
-            widgets: ThemeWidgets::default(),
+            items: Classic::default().items(),
             custom: false,
         })
         .collect()
@@ -1667,16 +1348,17 @@ fn load_custom_themes(path: &Path) -> Vec<ThemeEntry> {
                 back,
                 front,
                 image,
-                widgets: ThemeWidgets {
-                    show_cpu_arc: fchar(0),
-                    show_percent: fchar(1),
-                    show_temp: fchar(2),
-                    show_clock: fchar(3),
-                    show_ticks: fchar(4),
+                items: Classic {
+                    ring: fchar(0),
+                    percent: fchar(1),
+                    temperature: fchar(2),
+                    clock: fchar(3),
+                    ticks: fchar(4),
                     // Themes saved before this option existed don't have it.
-                    show_ram: flags.chars().nth(5) == Some('1'),
+                    ram: flags.chars().nth(5) == Some('1'),
                     label,
-                },
+                }
+                .items(),
                 custom: true,
             });
         }

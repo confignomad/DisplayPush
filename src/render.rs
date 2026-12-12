@@ -1,6 +1,6 @@
 // Draws a theme into a 480x480 RGB buffer without a window.
 //
-// It runs the same `draw_round_preview` the app shows, through a private egui
+// It runs the same `layout::draw_theme` the app shows, through a private egui
 // context, then fills the resulting triangles in software. So the screen and
 // the preview can't drift apart.
 
@@ -11,7 +11,7 @@ use egui::{ColorImage, Pos2, RawInput, Rect, Vec2};
 
 use crate::sensors::Readings;
 use crate::serial::{HEIGHT, WIDTH};
-use crate::{draw_round_preview, AppConfig, ThemeEntry};
+use crate::{layout, AppConfig, ThemeEntry};
 
 pub struct Renderer {
     ctx: egui::Context,
@@ -26,9 +26,6 @@ impl Renderer {
 
     /// RGB, 3 bytes per pixel, with the Rotate and Image flip settings applied.
     pub fn render(&mut self, theme: &ThemeEntry, cfg: &AppConfig, data: &Readings) -> Vec<u8> {
-        // The real backlight does the dimming, so skip the preview's overlay.
-        let mut cfg = cfg.clone();
-        cfg.brightness = 255;
         let size = Vec2::new(WIDTH as f32, HEIGHT as f32);
         let input = RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
@@ -37,7 +34,10 @@ impl Renderer {
         let out = self.ctx.run(input, |ctx| {
             egui::CentralPanel::default()
                 .frame(egui::Frame::none())
-                .show(ctx, |ui| draw_round_preview(ui, size.x, theme, &cfg, data));
+                .show(ctx, |ui| {
+                    let screen = Rect::from_min_size(Pos2::ZERO, size);
+                    layout::draw_theme(ui.painter(), screen, theme, cfg.fahrenheit, data);
+                });
         });
         for (id, delta) in &out.textures_delta.set {
             let image = match &delta.image {
@@ -171,8 +171,7 @@ mod tests {
     #[test]
     fn theme_fills_the_circle_and_leaves_corners_black() {
         let mut theme = crate::built_in_themes().remove(0);
-        theme.widgets.show_ram = true;
-        theme.widgets.show_clock = true;
+        theme.items = layout::Classic { ram: true, clock: true, ..Default::default() }.items();
         let data = Readings { cpu: Some(42.0), ram: Some(37.0), cpu_temp_c: Some(58.0) };
         let rgb = Renderer::new()
             .render(&theme, &AppConfig::default(), &data);
@@ -188,6 +187,38 @@ mod tests {
                 .save(path)
                 .unwrap();
         }
+    }
+
+    #[test]
+    fn items_land_where_they_are_put() {
+        use crate::layout::{Item, Kind, Source};
+        let mut theme = crate::built_in_themes().remove(0);
+        theme.back = egui::Color32::BLACK;
+        theme.front = egui::Color32::WHITE;
+        // 240 wide and 24 high, centered at 240,360, and 40% full.
+        theme.items = vec![Item::new(Kind::Bar(Source::Ram), 0.25, 0.5, 100)];
+        let data = Readings { ram: Some(40.0), ..Default::default() };
+        let mut renderer = Renderer::new();
+        let mut draw = |t: &ThemeEntry| renderer.render(t, &AppConfig::default(), &data);
+        let rgb = draw(&theme);
+        assert_eq!(pixel(&rgb, 140, 360), [255; 3]);
+        assert_eq!(pixel(&rgb, 300, 360), [56; 3], "the empty part is a dim track");
+        assert_eq!(pixel(&rgb, 140, 340), [0; 3]);
+        assert_eq!(pixel(&rgb, 110, 360), [0; 3]);
+        theme.items[0].x = 0.1;
+        theme.items[0].opacity = 50;
+        let rgb = draw(&theme);
+        assert_eq!(pixel(&rgb, 140, 360), [0; 3]);
+        // egui fades colors by brightness as the eye sees it, so not exactly half.
+        let faded = pixel(&rgb, 188, 360)[0];
+        assert!((120..=230).contains(&faded), "{faded}");
+        // Text leaves something near its spot and nothing far away.
+        theme.items = vec![Item::new(Kind::Text("HHH".into()), -0.3, 0.1, 100)];
+        let rgb = draw(&theme);
+        let lit = |y0: usize, y1: usize| {
+            (y0..y1).any(|y| (150..330).any(|x| pixel(&rgb, x, y)[0] > 200))
+        };
+        assert!(lit(76, 116) && !lit(130, 460));
     }
 
     #[test]

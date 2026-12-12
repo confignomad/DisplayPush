@@ -4,6 +4,7 @@
 // The format is described in docs/panel-format.md. Files can come from anyone,
 // so everything read here is checked and nothing in them is ever run.
 
+use std::collections::HashMap;
 use std::io::{Cursor, Read, Write};
 use std::path::Path;
 use std::sync::Arc;
@@ -13,18 +14,22 @@ use serde::{Deserialize, Serialize};
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
+use crate::layout::{self, Classic, Item, Kind, Source, TimeStyle};
 use crate::picture::{self, BackImage, Picture};
-use crate::{settings, ThemeEntry, ThemeWidgets};
+use crate::{settings, ThemeEntry};
 
 pub const EXTENSION: &str = "displaypush";
 const FORMAT: &str = "displaypush-panel";
 const LIST_FORMAT: &str = "displaypush-themes";
-const VERSION: u32 = 1;
+/// 1 had a fixed set of things to show. 2 has a list of items.
+const VERSION: u32 = 2;
 const PANEL_JSON: &str = "panel.json";
 const MAX_FILE_BYTES: u64 = 50 * 1024 * 1024;
 const MAX_JSON_BYTES: u64 = 256 * 1024;
 const MAX_PICTURE_BYTES: u64 = 50 * 1024 * 1024;
 const MAX_ENTRIES: usize = 50;
+/// The background and picture items together.
+const MAX_PICTURES: usize = 20;
 const MAX_TEXT: usize = 60;
 
 #[derive(Serialize, Deserialize)]
@@ -48,15 +53,63 @@ struct Panel {
     /// `#RRGGBB`
     background: String,
     foreground: String,
-    #[serde(default)]
-    label: String,
-    #[serde(default)]
-    show: Show,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     picture: Option<Placed>,
+    /// Bottom layer first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    items: Option<Vec<PanelItem>>,
+    /// Version 1 only.
+    #[serde(default, skip_serializing)]
+    label: String,
+    /// Version 1 only.
+    #[serde(default, skip_serializing)]
+    show: Show,
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Serialize, Deserialize)]
+struct PanelItem {
+    #[serde(flatten)]
+    kind: PanelKind,
+    #[serde(default)]
+    x: f32,
+    #[serde(default)]
+    y: f32,
+    size: f32,
+    #[serde(default = "full")]
+    opacity: u8,
+}
+
+fn full() -> u8 {
+    100
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum PanelKind {
+    Text {
+        text: String,
+    },
+    Value {
+        source: Source,
+        #[serde(default)]
+        before: String,
+    },
+    Time {
+        style: TimeStyle,
+    },
+    Ring {
+        source: Source,
+    },
+    Bar {
+        source: Source,
+    },
+    Ticks,
+    Image {
+        file: String,
+    },
+}
+
+#[derive(Default, Deserialize)]
 #[serde(default)]
 struct Show {
     cpu_ring: bool,
@@ -87,20 +140,10 @@ impl Default for Placed {
 impl Panel {
     fn from_theme(t: &ThemeEntry) -> Self {
         let hex = |c: Color32| format!("#{:02X}{:02X}{:02X}", c.r(), c.g(), c.b());
-        let w = &t.widgets;
         Self {
             name: t.name.clone(),
             background: hex(t.back),
             foreground: hex(t.front),
-            label: w.label.clone(),
-            show: Show {
-                cpu_ring: w.show_cpu_arc,
-                cpu_percent: w.show_percent,
-                cpu_temperature: w.show_temp,
-                ram: w.show_ram,
-                clock: w.show_clock,
-                ticks: w.show_ticks,
-            },
             picture: t.image.as_ref().map(|i| Placed {
                 file: i.picture.file.clone(),
                 zoom: i.zoom,
@@ -109,12 +152,15 @@ impl Panel {
                 rotate: i.rotate,
                 darken: i.darken,
             }),
+            items: Some(t.items.iter().map(PanelItem::from_item).collect()),
+            label: String::new(),
+            show: Show::default(),
         }
     }
 
     fn into_theme(
         self,
-        load: impl FnOnce(&str) -> Result<Picture, String>,
+        mut load: impl FnMut(&str) -> Result<Arc<Picture>, String>,
     ) -> Result<ThemeEntry, String> {
         let color = |text: &str| {
             text.strip_prefix('#')
@@ -124,7 +170,7 @@ impl Panel {
         let limit = picture::MAX_OFFSET;
         let image = match self.picture {
             Some(p) => Some(BackImage {
-                picture: Arc::new(load(&p.file)?),
+                picture: load(&p.file)?,
                 zoom: p.zoom.clamp(*picture::ZOOM_RANGE.start(), *picture::ZOOM_RANGE.end()),
                 x: p.x.clamp(-limit, limit),
                 y: p.y.clamp(-limit, limit),
@@ -133,21 +179,71 @@ impl Panel {
             }),
             None => None,
         };
+        let items = match self.items {
+            Some(list) if list.len() > layout::MAX_ITEMS => {
+                return Err(format!("it has more than {} items.", layout::MAX_ITEMS));
+            }
+            Some(list) => {
+                list.into_iter().map(|i| i.into_item(&mut load)).collect::<Result<_, _>>()?
+            }
+            None => Classic {
+                ring: self.show.cpu_ring,
+                percent: self.show.cpu_percent,
+                temperature: self.show.cpu_temperature,
+                ram: self.show.ram,
+                clock: self.show.clock,
+                ticks: self.show.ticks,
+                label: self.label,
+            }
+            .items(),
+        };
         Ok(ThemeEntry {
             name: self.name,
             front: color(&self.foreground)?,
             back: color(&self.background)?,
             image,
-            widgets: ThemeWidgets {
-                show_cpu_arc: self.show.cpu_ring,
-                show_percent: self.show.cpu_percent,
-                show_clock: self.show.clock,
-                show_temp: self.show.cpu_temperature,
-                show_ram: self.show.ram,
-                show_ticks: self.show.ticks,
-                label: self.label,
-            },
+            items,
             custom: true,
+        })
+    }
+}
+
+impl PanelItem {
+    fn from_item(item: &Item) -> Self {
+        let kind = match &item.kind {
+            Kind::Text(text) => PanelKind::Text { text: text.clone() },
+            Kind::Value { source, before } => {
+                PanelKind::Value { source: *source, before: before.clone() }
+            }
+            Kind::Time(style) => PanelKind::Time { style: *style },
+            Kind::Ring(source) => PanelKind::Ring { source: *source },
+            Kind::Bar(source) => PanelKind::Bar { source: *source },
+            Kind::Ticks => PanelKind::Ticks,
+            Kind::Image(picture) => PanelKind::Image { file: picture.file.clone() },
+        };
+        Self { kind, x: item.x, y: item.y, size: item.size, opacity: item.opacity }
+    }
+
+    fn into_item(
+        self,
+        load: &mut impl FnMut(&str) -> Result<Arc<Picture>, String>,
+    ) -> Result<Item, String> {
+        let kind = match self.kind {
+            PanelKind::Text { text } => Kind::Text(clean(&text)),
+            PanelKind::Value { source, before } => Kind::Value { source, before: clean(&before) },
+            PanelKind::Time { style } => Kind::Time(style),
+            PanelKind::Ring { source } => Kind::Ring(source),
+            PanelKind::Bar { source } => Kind::Bar(source),
+            PanelKind::Ticks => Kind::Ticks,
+            PanelKind::Image { file } => Kind::Image(load(&file)?),
+        };
+        let limit = layout::MAX_OFFSET;
+        Ok(Item {
+            kind,
+            x: self.x.clamp(-limit, limit),
+            y: self.y.clamp(-limit, limit),
+            size: self.size.clamp(*layout::SIZE_RANGE.start(), *layout::SIZE_RANGE.end()),
+            opacity: self.opacity.min(100),
         })
     }
 }
@@ -167,14 +263,30 @@ pub fn export(path: &Path, theme: &ThemeEntry) -> Result<(), String> {
     let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
     let options = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
     let failed = |e: String| format!("Couldn't export {:?}: {e}", theme.name);
-    if let (Some(image), Some(placed)) = (&theme.image, &mut panel.picture) {
-        if image.picture.is_missing() {
-            return Err(failed("its picture is missing. Choose the picture again first.".into()));
+    // Each picture goes in once, even if several items use it.
+    let mut names: HashMap<&str, String> = HashMap::new();
+    for picture in theme.pictures() {
+        if names.contains_key(picture.file.as_str()) {
+            continue;
         }
-        let kind = image.picture.file.rsplit('.').next().unwrap_or("jpg");
-        placed.file = format!("picture.{kind}");
-        zip.start_file(placed.file.as_str(), options).map_err(|e| failed(e.to_string()))?;
-        zip.write_all(image.picture.bytes()).map_err(|e| failed(e.to_string()))?;
+        if picture.is_missing() {
+            return Err(failed("one of its pictures is missing. Choose it again first.".into()));
+        }
+        if names.len() == MAX_PICTURES {
+            return Err(failed(format!("it has more than {MAX_PICTURES} pictures.")));
+        }
+        let kind = picture.file.rsplit('.').next().unwrap_or("jpg");
+        let name = format!("picture-{}.{kind}", names.len() + 1);
+        zip.start_file(name.as_str(), options).map_err(|e| failed(e.to_string()))?;
+        zip.write_all(picture.bytes()).map_err(|e| failed(e.to_string()))?;
+        names.insert(&picture.file, name);
+    }
+    let items = panel.items.iter_mut().flatten().filter_map(|i| match &mut i.kind {
+        PanelKind::Image { file } => Some(file),
+        _ => None,
+    });
+    for file in items.chain(panel.picture.as_mut().map(|p| &mut p.file)) {
+        *file = names[file.as_str()].clone();
     }
     let file = PanelFile { format: FORMAT.into(), version: VERSION, panel };
     let json = serde_json::to_string_pretty(&file).map_err(|e| failed(e.to_string()))?;
@@ -195,7 +307,6 @@ pub fn import(path: &Path) -> Result<ThemeEntry, String> {
     let data = std::fs::read(path).map_err(|e| failed(e.to_string()))?;
     let mut theme = import_bytes(data).map_err(failed)?;
     theme.name = tidy(&theme.name);
-    theme.widgets.label = tidy(&theme.widgets.label);
     if theme.name.is_empty() {
         theme.name = String::from("Imported theme");
     }
@@ -224,13 +335,33 @@ fn import_bytes(data: Vec<u8>) -> Result<ThemeEntry, String> {
     check_version(raw["version"].as_u64().unwrap_or(0).try_into().unwrap_or(u32::MAX))?;
     let file: PanelFile =
         serde_json::from_value(raw).map_err(|e| format!("its {PANEL_JSON} is damaged ({e})."))?;
-    file.panel.into_theme(|picture| {
-        if !matches!(picture, "picture.jpg" | "picture.png") {
-            return Err(format!("{picture:?} isn't an allowed picture name."));
+    let mut loaded: HashMap<String, Arc<Picture>> = HashMap::new();
+    file.panel.into_theme(|name| {
+        if let Some(picture) = loaded.get(name) {
+            return Ok(picture.clone());
         }
-        let bytes = read_entry(&mut zip, picture, MAX_PICTURE_BYTES)?;
-        Picture::from_file_bytes(bytes).map_err(|e| format!("its picture can't be used: {e}"))
+        if !is_picture_name(name) {
+            return Err(format!("{name:?} isn't an allowed picture name."));
+        }
+        if loaded.len() == MAX_PICTURES {
+            return Err(format!("it has more than {MAX_PICTURES} pictures."));
+        }
+        let bytes = read_entry(&mut zip, name, MAX_PICTURE_BYTES)?;
+        let picture = Picture::from_file_bytes(bytes)
+            .map_err(|e| format!("its picture can't be used: {e}"))?;
+        let picture = Arc::new(picture);
+        loaded.insert(name.into(), picture.clone());
+        Ok(picture)
     })
+}
+
+/// `picture.jpg` (version 1) or `picture-1.jpg`, and the same with `.png`.
+fn is_picture_name(name: &str) -> bool {
+    let Some((name, "jpg" | "png")) = name.split_once('.') else { return false };
+    let Some(rest) = name.strip_prefix("picture") else { return false };
+    let number = rest.strip_prefix('-').unwrap_or_default();
+    rest.is_empty()
+        || (1..=3).contains(&number.len()) && number.bytes().all(|b| b.is_ascii_digit())
 }
 
 /// Plain names, with or without folders, that can't lead anywhere else.
@@ -260,9 +391,12 @@ fn read_entry(
 }
 
 /// One short line, without control characters.
+fn clean(text: &str) -> String {
+    text.chars().filter(|c| !c.is_control()).take(MAX_TEXT).collect()
+}
+
 fn tidy(text: &str) -> String {
-    let text: String = text.chars().filter(|c| !c.is_control()).take(MAX_TEXT).collect();
-    text.trim().into()
+    clean(text).trim().into()
 }
 
 /// `name`, or `name (2)` and so on if it's taken.
@@ -288,8 +422,8 @@ pub fn file_name(theme: &str) -> String {
 /// picture that isn't there.
 pub fn save_list(path: &Path, themes: &[ThemeEntry]) -> std::io::Result<()> {
     let folder = picture::folder_for(path);
-    for image in themes.iter().filter_map(|t| t.image.as_ref()) {
-        image.picture.save(&folder)?;
+    for picture in themes.iter().flat_map(ThemeEntry::pictures) {
+        picture.save(&folder)?;
     }
     let list = ThemeList {
         format: LIST_FORMAT.into(),
@@ -300,13 +434,18 @@ pub fn save_list(path: &Path, themes: &[ThemeEntry]) -> std::io::Result<()> {
 }
 
 /// Loads the user's own themes. Themes saved by earlier versions are converted
-/// once, and the old file is kept as `themes.txt.backup`. The second value says
-/// what went wrong, if anything did.
+/// once, and the old file is kept with `.backup` on its name. The second value
+/// says what went wrong, if anything did.
 pub fn load_list(path: &Path) -> (Vec<ThemeEntry>, Option<String>) {
     let old = path.with_file_name("themes.txt");
     if path.exists() {
         return match read_list(path) {
-            Ok(themes) => (themes, None),
+            Ok((themes, VERSION)) => (themes, None),
+            Ok((themes, version)) => {
+                let backup = path.with_file_name(format!("themes.json.v{version}.backup"));
+                let result = std::fs::copy(path, backup).and_then(|_| save_list(path, &themes));
+                (themes, convert_error(result))
+            }
             Err(e) => {
                 // Saving would overwrite it, so keep a copy to repair by hand.
                 let copy = path.with_file_name("themes.json.damaged");
@@ -324,18 +463,24 @@ pub fn load_list(path: &Path) -> (Vec<ThemeEntry>, Option<String>) {
     let themes = crate::load_custom_themes(&old);
     let result = save_list(path, &themes)
         .and_then(|()| std::fs::rename(&old, path.with_file_name("themes.txt.backup")));
-    (themes, result.err().map(|e| format!("Couldn't convert your saved themes: {e}")))
+    (themes, convert_error(result))
 }
 
-fn read_list(path: &Path) -> Result<Vec<ThemeEntry>, String> {
+fn convert_error(result: std::io::Result<()>) -> Option<String> {
+    result.err().map(|e| format!("Couldn't convert your saved themes: {e}"))
+}
+
+fn read_list(path: &Path) -> Result<(Vec<ThemeEntry>, u32), String> {
     let text = std::fs::read(path).map_err(|e| e.to_string())?;
     let list: ThemeList = serde_json::from_slice(&text).map_err(|e| e.to_string())?;
     check_version(list.version)?;
     let folder = picture::folder_for(path);
-    list.themes
+    let themes: Result<_, String> = list
+        .themes
         .into_iter()
-        .map(|p| p.into_theme(|file| Ok(Picture::load(&folder, file))))
-        .collect()
+        .map(|p| p.into_theme(|file| Ok(Arc::new(Picture::load(&folder, file)))))
+        .collect();
+    Ok((themes?, list.version))
 }
 
 #[cfg(test)]
@@ -354,11 +499,11 @@ mod tests {
         image::RgbImage::from_fn(300, 200, |x, y| image::Rgb([x as u8, y as u8, 77]))
             .save(&photo)
             .unwrap();
-        let mut t = crate::EditDraft::new_blank().to_theme();
+        let mut t = crate::editor::EditDraft::new_blank().theme;
         t.name = "Fan: \"hot\"".into();
-        t.widgets.show_ram = true;
-        t.widgets.show_ticks = false;
-        t.widgets.label = "My PC".into();
+        t.items =
+            Classic { ram: true, ticks: false, label: "My PC".into(), ..Default::default() }
+                .items();
         t.image = Some(BackImage {
             zoom: 1.75,
             x: -0.2,
@@ -397,6 +542,34 @@ mod tests {
         assert!(
             back.image.unwrap().picture.bytes() == theme.image.as_ref().unwrap().picture.bytes()
         );
+
+        // Every kind of item, and the same picture used twice plus another one.
+        let mut full = theme.clone();
+        let picture = full.image.as_ref().unwrap().picture.clone();
+        let other = dir.join("other.png");
+        image::RgbaImage::from_pixel(30, 60, image::Rgba([1, 2, 3, 99])).save(&other).unwrap();
+        let other = Arc::new(Picture::import(&other).unwrap());
+        for kind in [
+            Kind::Time(TimeStyle::Hours12),
+            Kind::Time(TimeStyle::Date),
+            Kind::Bar(Source::CpuTemperature),
+            Kind::Ring(Source::Ram),
+            Kind::Ticks,
+            Kind::Image(picture),
+            Kind::Image(other),
+        ] {
+            full.items.push(Item { kind, x: -0.31, y: 0.123, size: 0.456, opacity: 42 });
+        }
+        export(&path, &full).unwrap();
+        let back = import(&path).unwrap();
+        assert!(back == full);
+        assert_eq!(ZipArchive::new(std::fs::File::open(&path).unwrap()).unwrap().len(), 3);
+        let list = dir.join("themes.json");
+        save_list(&list, std::slice::from_ref(&back)).unwrap();
+        let (again, problem) = load_list(&list);
+        assert!(problem.is_none() && again == [full]);
+        assert!(again[0].pictures().all(|p| !p.is_missing()));
+
         let plain = crate::built_in_themes().remove(3);
         export(&path, &plain).unwrap();
         assert_eq!(json(&import(&path).unwrap()), json(&plain));
@@ -436,10 +609,19 @@ mod tests {
         }
         zip_of(&path, &[("panel.json", b"{}")]);
         why("isn't a DisplayPush theme");
-        zip_of(&path, &[("panel.json", good.replace(":1,", ":2,").as_bytes())]);
+        zip_of(&path, &[("panel.json", good.replace(":1,", ":9,").as_bytes())]);
         why("newer version");
         zip_of(&path, &[("panel.json", good.replace("#FFFFFF", "#é1234").as_bytes())]);
         why("isn't a color");
+        let items = |list: &str| good.replace('}', &format!(r#","items":[{list}]}}"#));
+        zip_of(&path, &[("panel.json", items(r#"{"kind":"rocket","size":1}"#).as_bytes())]);
+        why("damaged");
+        let many = vec![r#"{"kind":"ticks","size":1}"#; 101].join(",");
+        zip_of(&path, &[("panel.json", items(&many).as_bytes())]);
+        why("more than 100 items");
+        let sneaky = items(r#"{"kind":"image","size":1,"file":"picture-1/../../x.png"}"#);
+        zip_of(&path, &[("panel.json", sneaky.as_bytes())]);
+        why("isn't an allowed picture name");
         zip_of(&path, &[("panel.json", &vec![b' '; 5_000_000])]);
         why("too big");
         zip_of(&path, &[("panel.json", &good.as_bytes()[..40])]);
@@ -484,12 +666,16 @@ mod tests {
         image::RgbImage::new(20, 20).write_to(&mut png, image::ImageOutputFormat::Png).unwrap();
         let text = r##"{"format":"displaypush-panel","version":1,"name":"\n\t","background":"#000000",
             "foreground":"#FFFFFF","extra":"ignored",
+            "items":[{"kind":"text","text":"a\nb ","x":-7,"size":1e9,"opacity":200}],
             "picture":{"file":"picture.png","zoom":1e30,"x":-9,"rotate":999,"darken":255}}"##;
         zip_of(&path, &[("panel.json", text.as_bytes()), ("picture.png", &png.into_inner())]);
         let t = import(&path).unwrap();
         assert_eq!(t.name, "Imported theme");
         let i = t.image.unwrap();
         assert_eq!((i.zoom, i.x, i.rotate, i.darken), (5.0, -2.5, 180.0, picture::MAX_DARKEN));
+        let i = &t.items[0];
+        assert_eq!((i.x, i.y, i.size, i.opacity), (-0.6, 0.0, 1.5, 100));
+        assert!(i.kind == Kind::Text("ab ".into()));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -516,8 +702,20 @@ mod tests {
         assert_eq!(problem, None);
         assert_eq!(json(&again[0]), json(&ThemeEntry { name: "Photo".into(), ..theme }));
         assert!(!again[0].image.as_ref().unwrap().picture.is_missing());
-        assert!(again[1].image.is_none() && !again[1].widgets.show_ram);
+        assert!(again[1].image.is_none() && again[1].items.len() == 5);
         assert_eq!(again[1].front, Color32::from_rgb(255, 0, 0));
+
+        // The format with a fixed set of things to show.
+        let v1 = r##"{"format":"displaypush-themes","version":1,"themes":[{"name":"V1",
+            "background":"#101820","foreground":"#00F5E7","label":"CPU","show":{"cpu_ring":true,
+            "cpu_percent":true,"cpu_temperature":true,"ram":true,"clock":true,"ticks":true}}]}"##;
+        std::fs::write(&new, v1).unwrap();
+        let (themes, problem) = load_list(&new);
+        assert_eq!(problem, None);
+        let all = Classic { ram: true, clock: true, ..Default::default() };
+        assert!(themes[0].items == all.items());
+        assert_eq!(std::fs::read_to_string(dir.join("themes.json.v1.backup")).unwrap(), v1);
+        assert!(load_list(&new).0 == themes);
 
         // A damaged list is reported and kept.
         std::fs::write(&new, "{ oops").unwrap();

@@ -9,7 +9,8 @@ Works with Turzx 2.1" round USB screens. Not affiliated with or endorsed by the 
 ## What it does
 
 - Shows CPU usage, RAM usage, CPU temperature and a clock, updated about once a second
-- 30 built-in themes, plus an editor for your own
+- 30 built-in themes, plus a layout editor: add, drag, resize and layer text, readings, clocks,
+  rings, bars and images
 - Your own PNG or JPG picture behind the readings
 - Share themes as `.displaypush` files, with a preview before anything is imported
 - Sends only the parts of the picture that change
@@ -44,14 +45,34 @@ DisplayPush remembers your settings and the chosen theme. They're saved with you
 `%APPDATA%\DisplayPush` (`settings.txt`, `themes.json` and the `images` folder). To start fresh, close the app and
 delete that folder.
 
-## Use your own picture
+## Design your own theme
 
-1. Open **Theme Editor**. To change a theme you already made, click **Edit** on it in
-   **Theme Shop**.
-2. Click **Choose picture…** and pick a PNG or JPG (up to 100 MB and 120 megapixels).
+1. Open **Theme Editor** for a new theme. To change one of yours, click **Edit** on it in
+   **Theme Shop**. To start from a built-in theme, click **Copy**.
+2. Click **+ Add item** and pick text, a reading, the time or date, a ring, a bar, dial ticks or an
+   image. **Clear all** starts from an empty screen.
+3. Click an item in the preview or the list to select it. Drag it to move it, and pull its corner
+   to resize it. Near the middle it snaps into place; untick **Snap to center** to turn that off.
+4. Use the controls to change what the item shows, its exact position, size and opacity.
+   **Bring up** and **Send down** change which item is on top.
+5. Click **Save**. The theme is selected; click **Start** on **Home** to show it.
+
+| Keys | What they do |
+|---|---|
+| Arrow keys | Move the selected item one pixel |
+| Delete | Delete it |
+| Ctrl+D | Duplicate it |
+| Ctrl+Z, Ctrl+Y | Undo, redo |
+
+Parts of an item outside the circle don't show on the screen.
+
+### Background picture
+
+1. In the editor, open the **Background** tab.
+2. Click **Choose picture…** and pick a PNG or JPG (up to 100 MB and 120 megapixels), or drop one
+   on the window.
 3. Drag the picture in the preview to move it. Use **Zoom**, **Rotate** and **Darken** to fit it.
    Darken makes the readings easier to see. **Reset** undoes all the placing.
-4. Click **Save**. The theme is selected; click **Start** on **Home** to show it.
 
 DisplayPush keeps its own copy, at most 2048 pixels on the longer side, so you can move or delete
 the original. The copy leaves out the photo's location and camera details. See-through parts of a
@@ -60,7 +81,7 @@ PNG show the theme's background color.
 ## Share a theme
 
 - **Export:** in **Theme Shop**, click **Export** on any theme and choose where to save it. The
-  `.displaypush` file holds the theme and its picture.
+  `.displaypush` file holds the theme and its pictures.
 - **Import:** click **Import…** in **Theme Shop**, or drop a `.displaypush` file on the window.
   You see a preview first. If you already have a theme with that name, you choose whether to keep
   both or replace yours.
@@ -68,19 +89,40 @@ PNG show the theme's background color.
 A file that is damaged, too big or unsafe is refused, and the app says why. The format is described
 in [docs/panel-format.md](docs/panel-format.md).
 
-Themes saved by earlier versions are converted once, the first time this version starts. The old
-list stays next to the new one as `themes.txt.backup`.
+Themes saved by earlier versions are converted once, the first time a newer version starts. The old
+list stays next to the new one, with `.backup` on its name.
 
-## CPU temperature
+## CPU temperature (optional, needs HWiNFO)
 
-Windows has no dependable CPU temperature, so DisplayPush reads it from
-[HWiNFO](https://www.hwinfo.com) while HWiNFO is running:
+DisplayPush works without HWiNFO. Only the CPU temperature needs it, and shows `--` without it.
 
-1. Start HWiNFO with **Sensors-only** ticked.
+To turn the temperature on:
+
+1. Install [HWiNFO 64](https://www.hwinfo.com/download/) and start it with **Sensors-only** ticked.
 2. Open the sensor settings and go to the **HWiNFO Gadget** tab.
 3. Tick **Enable reporting to Gadget**.
 4. Select the CPU temperature: **CPU (Tctl/Tdie)** on AMD, **CPU Package** on Intel.
 5. Tick **Report value in Gadget** for that one entry, then click **OK**.
+
+Keep HWiNFO running; you can minimize it. About 15 seconds after it closes, the temperature goes
+back to `--`, so you never see an old reading. For °F, click **°F** in **Settings**, or
+on a temperature item in the Theme Editor. It applies to all themes.
+
+### Why DisplayPush doesn't read the temperature itself
+
+Windows has no dependable CPU temperature for apps to read. Getting it from the processor takes a
+low-level driver and administrator rights, and we chose not to write one:
+
+- **Safety:** a bug in a driver can crash the whole PC or open a security hole. That's too much
+  risk for one number.
+- **Fewer permissions:** DisplayPush runs as a normal app, without administrator rights.
+- **Fewer false alarms:** hardware drivers like this can set off antivirus warnings.
+- **It's already been done well:** HWiNFO supports a wide range of processors and is kept up to
+  date.
+
+HWiNFO is a separate program with its own license. It isn't included with DisplayPush, and the two
+projects aren't affiliated. The free version is for non-commercial use only; see
+[HWiNFO's site](https://www.hwinfo.com/licenses/) for commercial use.
 
 ## Check the screen from a terminal
 

@@ -6,7 +6,7 @@ use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use egui::{Color32, ColorImage, TextureHandle, TextureId, TextureOptions};
+use egui::{Color32, ColorImage, TextureHandle, TextureId, TextureOptions, Vec2};
 use image::imageops::FilterType;
 use image::{DynamicImage, RgbaImage};
 
@@ -25,7 +25,7 @@ pub const MAX_DARKEN: u8 = 90;
 const KEEP_FRAMES: u64 = 120;
 
 /// A theme's background picture and where it sits.
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub struct BackImage {
     pub picture: Arc<Picture>,
     /// 1 fills the screen with the picture's shorter side.
@@ -53,6 +53,13 @@ pub struct Picture {
     /// Full size first, then each half the size of the one before. Colors are
     /// premultiplied by alpha.
     levels: Vec<RgbaImage>,
+}
+
+/// Kept copies are named after their contents.
+impl PartialEq for Picture {
+    fn eq(&self, other: &Self) -> bool {
+        self.file == other.file
+    }
 }
 
 impl Picture {
@@ -124,6 +131,20 @@ impl Picture {
         &self.bytes
     }
 
+    pub fn height_per_width(&self) -> f32 {
+        self.levels.first().map_or(1.0, |l| l.height() as f32 / l.width() as f32)
+    }
+
+    /// The whole picture at an exact size.
+    fn sized(&self, w: u32, h: u32) -> Option<ColorImage> {
+        // The smallest copy that's still big enough.
+        let big = |l: &&RgbaImage| l.width() >= w && l.height() >= h;
+        let from = self.levels.iter().rev().find(big).or(self.levels.first())?;
+        let out = image::imageops::resize(from, w, h, FilterType::Triangle);
+        let [w, h] = [w as usize, h as usize];
+        Some(ColorImage::from_rgba_premultiplied([w, h], out.as_raw()))
+    }
+
     pub fn is_missing(&self) -> bool {
         self.levels.is_empty()
     }
@@ -160,7 +181,7 @@ fn is_kept_name(file: &str) -> bool {
 
 /// Deletes a kept copy once no theme uses it.
 pub fn remove_if_unused(folder: &Path, file: &str, themes: &[ThemeEntry]) -> std::io::Result<()> {
-    let used = themes.iter().filter_map(|t| t.image.as_ref()).any(|i| i.picture.file == file);
+    let used = themes.iter().flat_map(ThemeEntry::pictures).any(|p| p.file == file);
     let path = folder.join(file);
     if used || !is_kept_name(file) || !path.is_file() {
         return Ok(());
@@ -306,26 +327,47 @@ fn sample(img: &RgbaImage, x: f32, y: f32) -> [f32; 4] {
 type Key = (String, [u32; 4], u8, Color32);
 type Cache = Arc<Mutex<HashMap<Key, (TextureHandle, u64)>>>;
 
-/// The theme's placed picture, ready to draw. Placing takes a few
-/// milliseconds, so the result is kept until something changes.
+/// The theme's placed picture, ready to draw.
 pub fn texture(ctx: &egui::Context, theme: &ThemeEntry) -> Option<TextureId> {
     let image = theme.image.as_ref().filter(|i| !i.picture.is_missing())?;
-    let cache: Cache =
-        ctx.data_mut(|d| d.get_temp_mut_or_default::<Cache>(egui::Id::new("pictures")).clone());
-    let now = ctx.frame_nr();
     let key = (
         image.picture.file.clone(),
         [image.zoom, image.x, image.y, image.rotate].map(f32::to_bits),
         image.darken,
         theme.back,
     );
+    cached(ctx, key, || Some(place(image, theme.back)))
+}
+
+/// A picture used as an item. `share` is its size in screen widths.
+pub fn item_texture(ctx: &egui::Context, picture: &Picture, share: Vec2) -> Option<TextureId> {
+    // Drawn at the real screen's size. Very tall or wide ones are stretched.
+    let pixels = |v: f32| (v * WIDTH as f32).round().clamp(1.0, 1024.0) as u32;
+    let (w, h) = (pixels(share.x), pixels(share.y));
+    // No background has this last number, which would be its rotation.
+    let key = (picture.file.clone(), [w, h, 0, u32::MAX], 0, Color32::TRANSPARENT);
+    cached(ctx, key, || picture.sized(w, h))
+}
+
+/// Making these takes a few milliseconds, so they're kept until they change.
+fn cached(
+    ctx: &egui::Context,
+    key: Key,
+    make: impl FnOnce() -> Option<ColorImage>,
+) -> Option<TextureId> {
+    let cache: Cache =
+        ctx.data_mut(|d| d.get_temp_mut_or_default::<Cache>(egui::Id::new("pictures")).clone());
+    let now = ctx.frame_nr();
     let mut cache = cache.lock().unwrap();
     cache.retain(|_, (_, used)| now.saturating_sub(*used) < KEEP_FRAMES);
-    let (handle, used) = cache.entry(key).or_insert_with(|| {
-        (ctx.load_texture("picture", place(image, theme.back), TextureOptions::LINEAR), now)
-    });
-    *used = now;
-    Some(handle.id())
+    if let Some((handle, used)) = cache.get_mut(&key) {
+        *used = now;
+        return Some(handle.id());
+    }
+    let handle = ctx.load_texture("picture", make()?, TextureOptions::LINEAR);
+    let id = handle.id();
+    cache.insert(key, (handle, now));
+    Some(id)
 }
 
 #[cfg(test)]

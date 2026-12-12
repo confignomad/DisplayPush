@@ -83,7 +83,20 @@ Part 2, panel files ([format](docs/panel-format.md)):
 - A theme can be exported, deleted and imported again, and comes back the same.
 - A damaged, unsupported or huge file gives a clear message and doesn't crash the app.
 
-## M3: Layout editor
+## M3: Layout editor (part 1 built, waiting for Ron's test)
+
+Part 1, move and resize:
+
+- [x] Items: text, readings, time and date, ring, bar, ticks and image (automated tests pass)
+- [x] Add, drag, resize, layer, duplicate, delete, snap to center, undo and redo (tested with
+      simulated mouse and keys)
+- [x] Earlier themes are converted with a backup, and look the same to within 1 step in 255
+- [x] Deleting a theme asks first
+- [ ] Ron builds a panel from an empty canvas, and the screen matches the preview
+
+Part 2, style each item (fonts, weight, color, alignment): not started.
+Part 3, gradients, palettes and colors that follow a value: not started.
+
 
 - Items: text, clock and date, CPU %, RAM, CPU temperature, ring gauge, bar and image.
   Animation and video items follow in M4 and M5.

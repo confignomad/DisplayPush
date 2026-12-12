@@ -1,6 +1,7 @@
 // DisplayPush: shows live PC stats on a small round USB screen.
 
 mod editor;
+mod fonts;
 mod layout;
 mod panel;
 mod picture;
@@ -159,6 +160,7 @@ impl App {
         let copy_error = settings::bring_over_old_files(&folder)
             .err()
             .map(|e| format!("Couldn't copy your DisplayDeck settings and themes: {e}"));
+        fonts::load_added(&folder.join(fonts::FOLDER));
         let user_themes_path = folder.join("themes.json");
         let (custom_themes, load_error) = panel::load_list(&user_themes_path);
         let settings_path = folder.join("settings.txt");
@@ -1083,6 +1085,15 @@ impl App {
                         ui.label("License: MIT");
                         ui.end_row();
                     });
+                ui.add_space(16.0);
+                ui.label(RichText::new("Fonts").size(14.0));
+                let text = "These fonts come with DisplayPush under the SIL Open Font License 1.1, not MIT.";
+                ui.label(RichText::new(text).color(TEXT_DIM).size(12.0));
+                for (family, license) in fonts::LICENSES {
+                    ui.collapsing(family, |ui| {
+                        ui.label(RichText::new(license).color(TEXT_DIM).size(11.0));
+                    });
+                }
             });
     }
 }
@@ -1122,6 +1133,7 @@ impl eframe::App for App {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        fonts::sync(ctx);
         self.apply_style(ctx);
         self.pusher.set_scene(self.current_theme(), &self.cfg);
         if self.screenshot.is_none() {

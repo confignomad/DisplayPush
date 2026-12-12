@@ -8,10 +8,10 @@ use std::sync::Arc;
 use egui::{Color32, CursorIcon, Frame, Key, Modifiers, Pos2, Rect, RichText, Rounding, Sense};
 use egui::{Stroke, Ui, Vec2};
 
-use crate::layout::{self, Classic, Item, Kind, Source, TimeStyle};
+use crate::layout::{self, Align, Classic, Item, Kind, Source, TimeStyle};
 use crate::picture::{self, BackImage, Picture};
 use crate::sensors::Readings;
-use crate::{color_edit, draw_round_preview, unit_picker, AppConfig, ThemeEntry};
+use crate::{color_edit, draw_round_preview, fonts, settings, unit_picker, AppConfig, ThemeEntry};
 use crate::{ACCENT, ERROR, NEW_THEME_BACK, NEW_THEME_FRONT, PANEL_BG, TEXT, TEXT_DIM};
 
 const CANVAS: f32 = 440.0;
@@ -53,6 +53,8 @@ pub struct EditDraft {
     /// becomes an item rather than the background.
     picking: Option<(Receiver<Result<Picture, String>>, bool)>,
     picture_error: Option<String>,
+    /// Font files being chosen and read, and the item that gets the font.
+    adding_font: Option<(Receiver<Result<String, String>>, usize)>,
 }
 
 impl EditDraft {
@@ -93,6 +95,7 @@ impl EditDraft {
             redo: Vec::new(),
             picking: None,
             picture_error: None,
+            adding_font: None,
         }
     }
 
@@ -120,6 +123,41 @@ impl EditDraft {
                 let _ = tx.send(Picture::import(&path));
             }
         });
+    }
+
+    /// Asks for font files, several at once for regular and bold.
+    fn choose_fonts(&mut self, item: usize) {
+        let (tx, rx) = channel();
+        self.adding_font = Some((rx, item));
+        self.picture_error = None;
+        std::thread::spawn(move || {
+            let files = rfd::FileDialog::new()
+                .set_title("Add fonts (pick regular and bold together)")
+                .add_filter("Fonts (TTF, OTF)", &["ttf", "otf"])
+                .pick_files();
+            let folder = settings::data_folder().join(fonts::FOLDER);
+            let added: Result<Vec<String>, String> =
+                files.unwrap_or_default().iter().map(|f| fonts::add(&folder, f)).collect();
+            // No answer means the user canceled.
+            if let Some(result) = added.map(|all| all.into_iter().next()).transpose() {
+                let _ = tx.send(result);
+            }
+        });
+    }
+
+    fn check_fonts(&mut self) {
+        let Some((rx, item)) = &self.adding_font else { return };
+        match rx.try_recv() {
+            Ok(Ok(family)) => {
+                if let Some(item) = self.theme.items.get_mut(*item).filter(|i| i.is_text()) {
+                    item.font = family;
+                }
+            }
+            Ok(Err(e)) => self.picture_error = Some(e),
+            Err(TryRecvError::Disconnected) => {}
+            Err(TryRecvError::Empty) => return,
+        }
+        self.adding_font = None;
     }
 
     /// Takes the chosen picture once it has been read.
@@ -255,8 +293,9 @@ impl EditDraft {
         if mouse.drag_started() {
             if let Some(p) = origin {
                 let held = self.selected.map(|i| (i, area_of(&self.theme.items[i])));
-                let resize =
-                    held.is_some_and(|(_, a)| handle(a, screen).expand(4.0).contains(p));
+                let resize = held.is_some_and(|(i, a)| {
+                    handle(a, &self.theme.items[i], screen).expand(4.0).contains(p)
+                });
                 // A selected item can be dragged even from under another one.
                 let keep = resize
                     || held.is_some_and(|(i, _)| {
@@ -277,8 +316,8 @@ impl EditDraft {
         {
             let item = &mut self.theme.items[i];
             if drag.resize {
-                let center = area_of(&drag.before).center();
-                let grow = to.distance(center) / from.distance(center).max(1.0);
+                let fixed = layout::anchor(screen, &drag.before);
+                let grow = to.distance(fixed) / from.distance(fixed).max(1.0);
                 item.size = (drag.before.size * grow)
                     .clamp(*layout::SIZE_RANGE.start(), *layout::SIZE_RANGE.end());
             } else {
@@ -307,10 +346,15 @@ impl EditDraft {
         if let Some(item) = self.selected.and_then(|i| self.theme.items.get(i)) {
             let area = layout::bounds(&painter, screen, item, cfg.fahrenheit, data);
             painter.rect_stroke(area.intersect(screen.shrink(1.0)), Rounding::ZERO, line);
-            let grip = handle(area, screen);
+            let grip = handle(area, item, screen);
             painter.rect(grip, Rounding::same(2.0), ACCENT, Stroke::new(1.0_f32, Color32::BLACK));
             if hover.is_some_and(|p| grip.expand(4.0).contains(p)) {
-                ui.ctx().set_cursor_icon(CursorIcon::ResizeNwSe);
+                let left = item.is_text() && item.align == Align::Right;
+                ui.ctx().set_cursor_icon(if left {
+                    CursorIcon::ResizeNeSw
+                } else {
+                    CursorIcon::ResizeNwSe
+                });
                 return;
             }
         }
@@ -323,7 +367,7 @@ impl EditDraft {
         }
     }
 
-    fn items_tab(&mut self, ui: &mut Ui, fahrenheit: &mut bool) {
+    fn items_tab(&mut self, ui: &mut Ui, cfg: &mut AppConfig, data: &Readings) {
         ui.horizontal(|ui| {
             let room = self.theme.items.len() < layout::MAX_ITEMS && self.picking.is_none();
             ui.add_enabled_ui(room, |ui| {
@@ -364,7 +408,7 @@ impl EditDraft {
             }
         });
         Frame::none().fill(crate::SIDEBAR_BG).inner_margin(6.0).show(ui, |ui| {
-            egui::ScrollArea::vertical().id_source("layers").max_height(150.0).show(ui, |ui| {
+            egui::ScrollArea::vertical().id_source("layers").max_height(120.0).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.spacing_mut().item_spacing.y = 2.0;
                 ui.spacing_mut().button_padding = Vec2::new(8.0, 4.0);
@@ -384,7 +428,11 @@ impl EditDraft {
             ui.label(small("Click an item in the preview or the list to change it."));
             return;
         };
-        item_controls(ui, i, &mut self.theme.items[i], fahrenheit);
+        let theme_color = self.theme.front;
+        let item = &mut self.theme.items[i];
+        if item_controls(ui, i, item, theme_color, cfg, data) && self.adding_font.is_none() {
+            self.choose_fonts(i);
+        }
         let last = self.theme.items.len() - 1;
         ui.horizontal(|ui| {
             ui.spacing_mut().button_padding.x = 10.0;
@@ -473,6 +521,7 @@ impl EditDraft {
         data: &Readings,
     ) -> Option<Action> {
         self.check_picture();
+        self.check_fonts();
         self.keys(ui);
         let mut action = None;
         ui.horizontal_top(|ui| {
@@ -502,30 +551,30 @@ impl EditDraft {
                 ui.horizontal(|ui| {
                     ui.label(small("Name"));
                     ui.add(egui::TextEdit::singleline(&mut self.theme.name).desired_width(170.0));
-                    ui.label(small("Item color"));
+                    ui.label(small("Theme color"));
                     color_edit(ui, &mut self.theme.front);
                 });
                 ui.horizontal(|ui| {
                     ui.selectable_value(&mut self.tab, Tab::Items, "Items");
                     ui.selectable_value(&mut self.tab, Tab::Background, "Background");
+                    // Up here so a long list of controls can't push them away.
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("Cancel").clicked() {
+                            action = Some(Action::Cancel);
+                        }
+                        if ui.button(RichText::new("Save").color(ACCENT)).clicked() {
+                            action = Some(Action::Save);
+                        }
+                    });
                 });
                 if let Some(e) = &self.picture_error {
                     let text = RichText::new(e).color(ERROR).size(12.0);
                     ui.add(egui::Label::new(text).wrap(true));
                 }
                 match self.tab {
-                    Tab::Items => self.items_tab(ui, &mut cfg.fahrenheit),
+                    Tab::Items => self.items_tab(ui, cfg, data),
                     Tab::Background => self.background_tab(ui),
                 }
-                ui.separator();
-                ui.horizontal(|ui| {
-                    if ui.button(RichText::new("Save").color(ACCENT)).clicked() {
-                        action = Some(Action::Save);
-                    }
-                    if ui.button("Cancel").clicked() {
-                        action = Some(Action::Cancel);
-                    }
-                });
             });
         });
         // One undo step per finished drag or text edit, not one per frame.
@@ -550,13 +599,25 @@ fn small(text: &str) -> RichText {
     RichText::new(text).color(TEXT_DIM).size(12.0)
 }
 
-/// The square to pull, at the item's lower right but always on the canvas.
-fn handle(area: Rect, screen: Rect) -> Rect {
+/// The square to pull, at the item's lower right but always on the canvas. Text
+/// aligned right grows to the left, so its handle is there.
+fn handle(area: Rect, item: &Item, screen: Rect) -> Rect {
+    let left = item.is_text() && item.align == Align::Right;
+    let corner = if left { area.left_bottom() } else { area.max };
     let inside = screen.shrink(HANDLE / 2.0);
-    Rect::from_center_size(inside.clamp(area.max), Vec2::splat(HANDLE))
+    Rect::from_center_size(inside.clamp(corner), Vec2::splat(HANDLE))
 }
 
-fn item_controls(ui: &mut Ui, index: usize, item: &mut Item, fahrenheit: &mut bool) {
+/// Returns true if the user wants to add a font file.
+fn item_controls(
+    ui: &mut Ui,
+    index: usize,
+    item: &mut Item,
+    theme_color: Color32,
+    cfg: &mut AppConfig,
+    data: &Readings,
+) -> bool {
+    let mut add_font = false;
     ui.label(RichText::new(item.name()).color(TEXT).size(13.0).strong());
     egui::Grid::new(("item_grid", index)).num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
         match &mut item.kind {
@@ -570,7 +631,7 @@ fn item_controls(ui: &mut Ui, index: usize, item: &mut Item, fahrenheit: &mut bo
                 if *source == Source::CpuTemperature {
                     ui.label(small("Unit"));
                     ui.horizontal(|ui| {
-                        unit_picker(ui, fahrenheit);
+                        unit_picker(ui, &mut cfg.fahrenheit);
                         ui.label(small("for all themes"));
                     });
                     ui.end_row();
@@ -598,6 +659,37 @@ fn item_controls(ui: &mut Ui, index: usize, item: &mut Item, fahrenheit: &mut bo
                 ui.end_row();
             }
             Kind::Image(_) | Kind::Ticks => {}
+        }
+        if item.is_text() {
+            ui.label(small("Font"));
+            ui.horizontal(|ui| add_font = font_picker(ui, item));
+            ui.end_row();
+            ui.label(small("Align"));
+            ui.horizontal(|ui| {
+                for align in Align::ALL {
+                    let button = ui.selectable_label(item.align == align, align.label());
+                    if button.on_hover_text("What stays put when the text gets longer").clicked() {
+                        realign(ui, item, align, cfg, data);
+                    }
+                }
+            });
+            ui.end_row();
+        }
+        if !matches!(item.kind, Kind::Image(_)) {
+            ui.label(small("Color"));
+            ui.horizontal(|ui| {
+                let mut own = item.color.unwrap_or(theme_color);
+                let before = own;
+                color_edit(ui, &mut own);
+                if own != before {
+                    item.color = Some(own);
+                }
+                let follows = item.color.is_none();
+                if ui.selectable_label(follows, "Theme color").clicked() {
+                    item.color = if follows { Some(theme_color) } else { None };
+                }
+            });
+            ui.end_row();
         }
         ui.label(small("Position"));
         ui.horizontal(|ui| {
@@ -630,6 +722,44 @@ fn item_controls(ui: &mut Ui, index: usize, item: &mut Item, fahrenheit: &mut bo
         ui.add(egui::Slider::new(&mut item.opacity, 5..=100).suffix("%"));
         ui.end_row();
     });
+    add_font
+}
+
+/// Returns true if the user wants to add a font file.
+fn font_picker(ui: &mut Ui, item: &mut Item) -> bool {
+    const STANDARD: &str = "Standard";
+    let mut add = false;
+    let shown = if item.font.is_empty() { STANDARD } else { &item.font };
+    egui::ComboBox::from_id_source("font").selected_text(shown).width(150.0).show_ui(ui, |ui| {
+        ui.selectable_value(&mut item.font, String::new(), STANDARD);
+        for family in fonts::families() {
+            // Each name in its own font, except where that couldn't be read.
+            let shown = if family.starts_with("DSEG") { "" } else { &family };
+            let font = fonts::font_id(ui.ctx(), shown, false, 14.0);
+            let name = RichText::new(&family).font(font);
+            ui.selectable_value(&mut item.font, family, name);
+        }
+        ui.separator();
+        add = ui.selectable_label(false, "Add font files…").clicked();
+    });
+    if fonts::is_missing(&item.font) {
+        ui.label(RichText::new("Not on this PC").color(ERROR).size(12.0));
+    } else {
+        let both = fonts::has_both(&item.font);
+        // With only one weight there's nothing to choose.
+        ui.add_enabled(both, egui::Checkbox::new(&mut item.bold, "Bold"))
+            .on_disabled_hover_text("This font has one weight here. Add its bold file to choose.");
+    }
+    add
+}
+
+/// Changes the alignment without moving the text.
+fn realign(ui: &Ui, item: &mut Item, align: Align, cfg: &AppConfig, data: &Readings) {
+    let screen = Rect::from_min_size(Pos2::ZERO, Vec2::splat(CANVAS));
+    let area = layout::bounds(ui.painter(), screen, item, cfg.fahrenheit, data);
+    let x = (align.point(area).x - screen.center().x) / CANVAS;
+    item.x = x.clamp(-layout::MAX_OFFSET, layout::MAX_OFFSET);
+    item.align = align;
 }
 
 fn source_picker(ui: &mut Ui, source: &mut Source) {
@@ -813,6 +943,25 @@ mod tests {
         assert_eq!((b.draft.theme.items.len(), b.draft.selected), (2, None));
         b.key(Key::Delete, Modifiers::NONE); // nothing selected
         assert_eq!(b.draft.theme.items.len(), 2);
+    }
+
+    #[test]
+    fn alignment_keeps_the_text_in_place_and_resizes_from_its_end() {
+        let mut b = Bench::new(vec![text(0.0)]);
+        b.click(b.at(0.0, 0.0));
+        let middle = |b: &Bench| b.find("Hello").unwrap();
+        let before = middle(&b);
+        for (button, side) in [("Right", 1.0), ("Left", -1.0)] {
+            b.click(b.find(button).unwrap());
+            assert!(middle(&b).distance(before) < 1.5, "{button}");
+            assert!(b.item(0).x * side > 0.03, "{button} {}", b.item(0).x);
+        }
+        // The left end stays where it is while the corner is pulled.
+        let x = b.item(0).x;
+        b.drag(b.at(-x, 0.06), b.at(-x + 0.2, 0.12));
+        assert!(b.item(0).size > 0.15 && b.item(0).x == x, "{}", b.item(0).size);
+        b.click(b.find("Center").unwrap());
+        assert_eq!(b.item(0).align, Align::Center);
     }
 
     #[test]

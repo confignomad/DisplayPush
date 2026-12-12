@@ -16,6 +16,7 @@ serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 serialport = "4.10"  # MPL-2.0, fine as a dependency of an MIT app
 sysinfo = { version = "0.40.5", default-features = false, features = ["system"] }
+ttf-parser = "0.25.1"
 zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [profile.release]
@@ -26,4 +27,4 @@ lto = "thin"
 winreg = { version = "0.56.0", features = ["chrono"] }
 raw-window-handle = "0.6.2"
 tray-icon = { version = "0.28.0", default-features = false }
-windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }

@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
-use crate::layout::{self, Classic, Item, Kind, Source, TimeStyle};
+use crate::layout::{self, Align, Classic, Item, Kind, Source, TimeStyle};
 use crate::picture::{self, BackImage, Picture};
 use crate::{settings, ThemeEntry};
 
@@ -77,6 +77,30 @@ struct PanelItem {
     size: f32,
     #[serde(default = "full")]
     opacity: u8,
+    /// Left out to follow the theme's foreground color.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    color: Option<String>,
+    /// A font's family name. Never the font itself.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    font: String,
+    #[serde(default, skip_serializing_if = "is_default")]
+    bold: bool,
+    #[serde(default, skip_serializing_if = "is_default")]
+    align: Align,
+}
+
+fn is_default<T: Default + PartialEq>(value: &T) -> bool {
+    *value == T::default()
+}
+
+fn read_color(text: &str) -> Result<Color32, String> {
+    text.strip_prefix('#')
+        .and_then(crate::parse_hex_color)
+        .ok_or_else(|| format!("{text:?} isn't a color like #1A2B3C"))
+}
+
+fn write_color(c: Color32) -> String {
+    format!("#{:02X}{:02X}{:02X}", c.r(), c.g(), c.b())
 }
 
 fn full() -> u8 {
@@ -139,11 +163,10 @@ impl Default for Placed {
 
 impl Panel {
     fn from_theme(t: &ThemeEntry) -> Self {
-        let hex = |c: Color32| format!("#{:02X}{:02X}{:02X}", c.r(), c.g(), c.b());
         Self {
             name: t.name.clone(),
-            background: hex(t.back),
-            foreground: hex(t.front),
+            background: write_color(t.back),
+            foreground: write_color(t.front),
             picture: t.image.as_ref().map(|i| Placed {
                 file: i.picture.file.clone(),
                 zoom: i.zoom,
@@ -162,11 +185,6 @@ impl Panel {
         self,
         mut load: impl FnMut(&str) -> Result<Arc<Picture>, String>,
     ) -> Result<ThemeEntry, String> {
-        let color = |text: &str| {
-            text.strip_prefix('#')
-                .and_then(crate::parse_hex_color)
-                .ok_or_else(|| format!("{text:?} isn't a color like #1A2B3C"))
-        };
         let limit = picture::MAX_OFFSET;
         let image = match self.picture {
             Some(p) => Some(BackImage {
@@ -199,8 +217,8 @@ impl Panel {
         };
         Ok(ThemeEntry {
             name: self.name,
-            front: color(&self.foreground)?,
-            back: color(&self.background)?,
+            front: read_color(&self.foreground)?,
+            back: read_color(&self.background)?,
             image,
             items,
             custom: true,
@@ -221,7 +239,17 @@ impl PanelItem {
             Kind::Ticks => PanelKind::Ticks,
             Kind::Image(picture) => PanelKind::Image { file: picture.file.clone() },
         };
-        Self { kind, x: item.x, y: item.y, size: item.size, opacity: item.opacity }
+        Self {
+            kind,
+            x: item.x,
+            y: item.y,
+            size: item.size,
+            opacity: item.opacity,
+            color: item.color.map(write_color),
+            font: item.font.clone(),
+            bold: item.bold,
+            align: item.align,
+        }
     }
 
     fn into_item(
@@ -244,6 +272,10 @@ impl PanelItem {
             y: self.y.clamp(-limit, limit),
             size: self.size.clamp(*layout::SIZE_RANGE.start(), *layout::SIZE_RANGE.end()),
             opacity: self.opacity.min(100),
+            color: self.color.as_deref().map(read_color).transpose()?,
+            font: tidy(&self.font),
+            bold: self.bold,
+            align: self.align,
         })
     }
 }
@@ -395,7 +427,7 @@ fn clean(text: &str) -> String {
     text.chars().filter(|c| !c.is_control()).take(MAX_TEXT).collect()
 }
 
-fn tidy(text: &str) -> String {
+pub fn tidy(text: &str) -> String {
     clean(text).trim().into()
 }
 
@@ -558,7 +590,17 @@ mod tests {
             Kind::Image(picture),
             Kind::Image(other),
         ] {
-            full.items.push(Item { kind, x: -0.31, y: 0.123, size: 0.456, opacity: 42 });
+            full.items.push(Item {
+                kind,
+                x: -0.31,
+                y: 0.123,
+                size: 0.456,
+                opacity: 42,
+                color: Some(Color32::from_rgb(1, 2, 3)),
+                font: "Some Font".into(),
+                bold: true,
+                align: Align::Right,
+            });
         }
         export(&path, &full).unwrap();
         let back = import(&path).unwrap();

@@ -80,6 +80,21 @@ Quit DisplayPush before you build it again. Windows can't replace the program wh
 
 Parts of an item outside the circle don't show on the screen.
 
+### Fonts, color and alignment
+
+- **Font:** pick one from the list. Barlow, Bebas Neue, Chakra Petch, DSEG7 Classic, IBM Plex Mono,
+  Rajdhani and Share Tech Mono come with the app. DSEG7 looks like a digital clock and is best for
+  numbers.
+- **Your own font:** choose **Add font files…** and pick `.ttf` or `.otf` files (up to 30 MB each). For a font with a **Bold** switch, pick its regular and bold files together. Windows
+  keeps its fonts in `C:\Windows\Fonts`.
+- **Color:** each item can have its own. **Theme color** makes it follow the theme again.
+- **Align:** what stays put when the text gets longer. With **Left**, `5%` and `100%` start at the
+  same spot.
+
+DisplayPush copies added fonts to `%APPDATA%\DisplayPush\fonts`. To remove one, quit the app and
+delete its file there. Exported themes hold only a font's name, because most font licenses don't
+allow sharing the file. On a PC without that font, the standard one is used until it's added.
+
 ### Background picture
 
 1. In the editor, open the **Background** tab.
@@ -180,6 +195,11 @@ protection, GPU readings, weather.
 - The screen's command bytes come from
   [usausa/turing-smart-screen](https://github.com/usausa/turing-smart-screen)
   (MIT, © 2021 machi_pon)
+
+## Font licenses
+
+The included fonts use the SIL Open Font License 1.1, not MIT. Their licenses and sources are in
+[`assets/fonts`](assets/fonts/README.md), and on the **About** page in the app.
 
 ## License
 

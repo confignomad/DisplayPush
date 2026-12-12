@@ -15,6 +15,7 @@ use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, WAIT_OB
 use windows_sys::Win32::System::Threading::{
     CreateEventW, SetEvent, WaitForSingleObject, INFINITE,
 };
+use windows_sys::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, IsIconic, PostMessageW, SetForegroundWindow, ShowWindow, ASFW_ANY,
     SW_HIDE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, WM_CLOSE, WM_PAINT,
@@ -71,14 +72,25 @@ impl Window {
     }
 
     fn close(self) {
-        // eframe only acts on a close when the window next redraws, which a
-        // hidden or minimized one never does. So ask for that here as well.
         // SAFETY: as above.
-        unsafe {
-            PostMessageW(self.handle(), WM_CLOSE, 0, 0);
-            PostMessageW(self.handle(), WM_PAINT, 0, 0);
-        }
+        unsafe { PostMessageW(self.handle(), WM_CLOSE, 0, 0) };
     }
+}
+
+/// eframe only acts on a close when the window next redraws, which a hidden or
+/// minimized one never does. So every close asks for that as well.
+unsafe extern "system" fn redraw_after_close(
+    window: *mut c_void,
+    message: u32,
+    w: usize,
+    l: isize,
+    _id: usize,
+    _data: usize,
+) -> isize {
+    if message == WM_CLOSE {
+        PostMessageW(window, WM_PAINT, 0, 0);
+    }
+    DefSubclassProc(window, message, w, l)
 }
 
 pub struct Tray {
@@ -94,6 +106,8 @@ impl Tray {
             Ok(RawWindowHandle::Win32(h)) => Window(h.hwnd.get()),
             _ => return Err(String::from("the window has no handle")),
         };
+        // SAFETY: called on the window's own thread, and the function lives forever.
+        unsafe { SetWindowSubclass(window.handle(), Some(redraw_after_close), 1, 0) };
         std::thread::spawn(move || {
             // SAFETY: the event stays open until the app exits.
             while unsafe { WaitForSingleObject(only.0 as *mut c_void, INFINITE) } == WAIT_OBJECT_0 {

@@ -575,6 +575,7 @@ dependencies = [
  "serialport",
  "sysinfo",
  "tray-icon",
+ "ttf-parser",
  "windows-sys 0.61.2",
  "winreg",
  "zip",

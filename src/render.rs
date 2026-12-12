@@ -11,7 +11,7 @@ use egui::{ColorImage, Pos2, RawInput, Rect, Vec2};
 
 use crate::sensors::Readings;
 use crate::serial::{HEIGHT, WIDTH};
-use crate::{layout, AppConfig, ThemeEntry};
+use crate::{fonts, layout, AppConfig, ThemeEntry};
 
 pub struct Renderer {
     ctx: egui::Context,
@@ -26,6 +26,7 @@ impl Renderer {
 
     /// RGB, 3 bytes per pixel, with the Rotate and Image flip settings applied.
     pub fn render(&mut self, theme: &ThemeEntry, cfg: &AppConfig, data: &Readings) -> Vec<u8> {
+        fonts::sync(&self.ctx);
         let size = Vec2::new(WIDTH as f32, HEIGHT as f32);
         let input = RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
@@ -187,6 +188,46 @@ mod tests {
                 .save(path)
                 .unwrap();
         }
+    }
+
+    #[test]
+    fn items_use_their_own_font_color_and_alignment() {
+        use crate::layout::{Align, Item, Kind};
+        let dir = std::env::temp_dir().join("displaypush-render-font-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("font.ttf");
+        std::fs::write(&file, fonts::tests::sample()).unwrap();
+        let mut theme = crate::built_in_themes().remove(0);
+        theme.back = egui::Color32::BLACK;
+        theme.front = egui::Color32::WHITE;
+        theme.items = vec![Item::new(Kind::Text("iiii".into()), 0.0, 0.1, 100)];
+        let mut renderer = Renderer::new();
+        let mut draw = |t: &ThemeEntry| {
+            let rgb = renderer.render(t, &AppConfig::default(), &Readings::default());
+            // The columns with anything red or white near the middle.
+            let lit: Vec<usize> = (40..440)
+                .filter(|&x| (200..280).any(|y| pixel(&rgb, x, y)[0] > 120))
+                .collect();
+            let green = (40..440).any(|x| (200..280).any(|y| pixel(&rgb, x, y)[1] > 120));
+            (lit[0], lit[lit.len() - 1], green)
+        };
+        let standard = draw(&theme);
+        assert!((standard.0 + standard.1).abs_diff(480) < 8 && standard.2, "{standard:?}");
+
+        // Added while running, like in the app. Every letter is equally wide.
+        fonts::add(&dir.join("fonts"), &file).unwrap();
+        theme.items[0].font = "Hack".into();
+        theme.items[0].color = Some(egui::Color32::RED);
+        let wide = draw(&theme);
+        assert!(wide.1 - wide.0 > (standard.1 - standard.0) * 3 / 2, "{standard:?} {wide:?}");
+        assert!(!wide.2, "only red");
+
+        for (align, from, to) in [(Align::Left, 238, 360), (Align::Right, 120, 242)] {
+            theme.items[0].align = align;
+            let (first, last, _) = draw(&theme);
+            assert!(first >= from && last <= to, "{align:?} {first} {last}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

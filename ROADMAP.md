@@ -92,6 +92,7 @@ Part 1, move and resize:
       simulated mouse and keys)
 - [x] Earlier themes are converted with a backup, and look the same to within 1 step in 255
 - [x] Deleting a theme asks first
+- [x] Ron moved and resized items, and the result showed on the screen
 - [ ] Ron builds a panel from an empty canvas, and the screen matches the preview
 
 Keeps running in the tray (added by Ron on December 12, 2026):
@@ -101,7 +102,14 @@ Keeps running in the tray (added by Ron on December 12, 2026):
 - [x] About 1% of one processor core while hidden
 - [x] Ron confirmed it: the screen stays live, and Quit closes the app
 
-Part 2, style each item (fonts, weight, color, alignment): not started.
+Part 2, style each item (done):
+
+- [x] Font per item, with the user's own TTF and OTF files
+- [x] Bold where the font has it, a color per item, and alignment
+- [x] Exported themes hold only the font's name
+- [x] Seven built-in fonts (SIL Open Font License), picked by Ron on December 12, 2026
+- [x] Ron confirmed the fonts look right on the screen
+
 Part 3, gradients, palettes and colors that follow a value: not started.
 
 

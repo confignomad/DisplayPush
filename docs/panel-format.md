@@ -40,7 +40,7 @@ A `.displaypush` file is an ordinary ZIP file:
 | `format` | Always `displaypush-panel`. Required. |
 | `version` | `2`. Required. DisplayPush refuses files with a higher number than it knows. |
 | `name` | Shown in the app, cut to 60 characters on import. Required. |
-| `background`, `foreground` | Colors as `#RRGGBB`. Required. Items are drawn in the foreground color. |
+| `background`, `foreground` | Colors as `#RRGGBB`. Required. Items use the foreground color unless they have their own. |
 | `picture` | The background picture. Leave it out for a plain background. |
 | `picture.zoom` | 0.2 to 5. At 1, the picture's shorter side fills the screen. |
 | `picture.x`, `picture.y` | Distance from the center in screen widths, -2.5 to 2.5. Right and down are positive. |
@@ -61,6 +61,13 @@ Every item has:
 | `x`, `y` | The item's center, measured from the screen's center in screen widths, -0.6 to 0.6. |
 | `size` | Letter height for text, otherwise the width, in screen widths. 0.02 to 1.5. Required. |
 | `opacity` | Percent, 0 to 100. 100 if left out. |
+| `color` | `#RRGGBB`. Follows `foreground` if left out. Images ignore it. |
+| `font` | Text only: the font's family name. The app's standard font if left out. |
+| `bold` | Text only: `true` or `false`. `false` if left out. |
+| `align` | Text only: `left`, `center` or `right`. `center` if left out. |
+
+With `align` set to `left` or `right`, `x` is the position of the text's left or right end instead
+of its center.
 
 | `kind` | Draws | Extra fields |
 |---|---|---|
@@ -89,9 +96,12 @@ Import reads the file in memory. It never unpacks to disk and never runs anythin
 
 ## Fonts
 
-Version 2 has no fonts: every theme uses the app's own. When themes can choose fonts, a font will
-only go in the file if its license allows that. Otherwise the file will hold the font's name and a
-fallback.
+The fonts that come with DisplayPush are always there: `Barlow`, `Bebas Neue`, `Chakra Petch`,
+`DSEG7 Classic`, `IBM Plex Mono`, `Rajdhani` and `Share Tech Mono`.
+
+Files hold a font's name, never the font itself, because most font licenses don't allow sharing it.
+If the font isn't on the PC, the text is drawn with the app's standard font, and the editor says
+so. The name is kept, so adding the font later brings the right look back.
 
 ## Version 1
 

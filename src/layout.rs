@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use crate::picture::{self, Picture};
 use crate::sensors::Readings;
 use crate::serial::WIDTH;
-use crate::ThemeEntry;
+use crate::{fonts, ThemeEntry};
 
 pub const MAX_ITEMS: usize = 100;
 /// Item centers can sit a little outside the screen, but not get lost.
@@ -110,22 +110,69 @@ pub enum Kind {
     Image(Arc<Picture>),
 }
 
+/// Which part of a text stays put when its length changes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Align {
+    Left,
+    #[default]
+    Center,
+    Right,
+}
+
+impl Align {
+    pub const ALL: [Self; 3] = [Self::Left, Self::Center, Self::Right];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Left => "Left",
+            Self::Center => "Center",
+            Self::Right => "Right",
+        }
+    }
+
+    /// That part of `area`, halfway down.
+    pub fn point(self, area: Rect) -> Pos2 {
+        match self {
+            Self::Left => area.left_center(),
+            Self::Center => area.center(),
+            Self::Right => area.right_center(),
+        }
+    }
+}
+
 #[derive(Clone, PartialEq)]
 pub struct Item {
     pub kind: Kind,
-    /// Distance of the item's center from the screen's center. Right and down
-    /// are positive.
+    /// Distance from the screen's center to the item's center, or to its left
+    /// or right end if it's text aligned that way. Right and down are positive.
     pub x: f32,
     pub y: f32,
     /// Letter height for text, otherwise the width.
     pub size: f32,
     /// Percent.
     pub opacity: u8,
+    /// None follows the theme's color.
+    pub color: Option<Color32>,
+    /// Family name. Empty is the standard font. Text only, like the next two.
+    pub font: String,
+    pub bold: bool,
+    pub align: Align,
 }
 
 impl Item {
     pub fn new(kind: Kind, y: f32, size: f32, opacity: u8) -> Self {
-        Self { kind, x: 0.0, y, size, opacity }
+        Self {
+            kind,
+            x: 0.0,
+            y,
+            size,
+            opacity,
+            color: None,
+            font: String::new(),
+            bold: false,
+            align: Align::Center,
+        }
     }
 
     /// What the layer list calls it.
@@ -140,6 +187,10 @@ impl Item {
             Kind::Ticks => "Dial ticks".into(),
             Kind::Image(_) => "Image".into(),
         }
+    }
+
+    pub fn is_text(&self) -> bool {
+        matches!(self.kind, Kind::Text(_) | Kind::Value { .. } | Kind::Time(_))
     }
 
     fn text(&self, data: &Readings, fahrenheit: bool) -> Option<String> {
@@ -271,15 +322,16 @@ fn draw_item(
     let area = bounds(painter, screen, item, fahrenheit, data);
     let (center, width) = (area.center(), area.width());
     let opacity = f32::from(item.opacity.min(100));
-    let front = faded(theme.front, opacity);
+    let full = item.color.unwrap_or(theme.front);
+    let front = faded(full, opacity);
     // A solid mix rather than see-through, so overlaps don't show.
     let dim = |front: u8, back: u8| (f32::from(front) * 0.22 + f32::from(back) * 0.78) as u8;
-    let (f, b) = (theme.front, theme.back);
+    let (f, b) = (full, theme.back);
     let track = Color32::from_rgb(dim(f.r(), b.r()), dim(f.g(), b.g()), dim(f.b(), b.b()));
     let track = faded(track, opacity);
 
     if let Some(text) = item.text(data, fahrenheit) {
-        let font = FontId::proportional(item.size * screen.width());
+        let font = font_of(painter, item, screen.width());
         painter.text(center, Align2::CENTER_CENTER, text, font, front);
         return;
     }
@@ -310,7 +362,7 @@ fn draw_item(
                 let out = Vec2::angled(i as f32 / 60.0 * TAU - TAU / 4.0);
                 let from = width / 2.0 - 10.0 * px;
                 let to = width / 2.0 - if big { 18.0 } else { 14.0 } * px;
-                let color = if big { front } else { faded(theme.front, opacity * 120.0 / 255.0) };
+                let color = if big { front } else { faded(full, opacity * 120.0 / 255.0) };
                 let line = Stroke::new(if big { 1.6 } else { 1.0 } * px, color);
                 painter.line_segment([center + out * from, center + out * to], line);
             }
@@ -345,6 +397,15 @@ fn draw_arc(painter: &Painter, center: Pos2, width: f32, fraction: f32, color: C
     painter.add(Shape::line(points, Stroke::new(thick, color)));
 }
 
+fn font_of(painter: &Painter, item: &Item, width: f32) -> FontId {
+    fonts::font_id(painter.ctx(), &item.font, item.bold, item.size * width)
+}
+
+/// The point an item is placed by, which stays put when it's resized.
+pub fn anchor(screen: Rect, item: &Item) -> Pos2 {
+    screen.center() + Vec2::new(item.x, item.y) * screen.width()
+}
+
 /// Where an item sits inside `screen`.
 pub fn bounds(
     painter: &Painter,
@@ -355,7 +416,7 @@ pub fn bounds(
 ) -> Rect {
     let width = item.size * screen.width();
     let size = if let Some(text) = item.text(data, fahrenheit) {
-        painter.layout_no_wrap(text, FontId::proportional(width), Color32::WHITE).size()
+        painter.layout_no_wrap(text, font_of(painter, item, screen.width()), Color32::WHITE).size()
     } else {
         match &item.kind {
             Kind::Bar(_) => Vec2::new(width, width * BAR_HEIGHT),
@@ -363,7 +424,12 @@ pub fn bounds(
             _ => Vec2::splat(width),
         }
     };
-    Rect::from_center_size(screen.center() + Vec2::new(item.x, item.y) * screen.width(), size)
+    let area = Rect::from_center_size(anchor(screen, item), size);
+    if item.is_text() {
+        area.translate(area.center() - item.align.point(area))
+    } else {
+        area
+    }
 }
 
 /// The item under `at`, topmost first. Rings and ticks only count along their

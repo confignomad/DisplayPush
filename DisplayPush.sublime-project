@@ -1,0 +1,16 @@
+{
+  "folders": [{ "path": ".", "folder_exclude_patterns": ["target"] }],
+  "build_systems": [
+    {
+      "name": "DisplayPush",
+      "cmd": ["cargo", "run", "--release"],
+      "working_dir": "$project_path",
+      "file_regex": "^\\s*--> ([^:]+):(\\d+):(\\d+)",
+      "variants": [
+        { "name": "Probe", "cmd": ["cargo", "run", "--release", "--", "--probe"] },
+        { "name": "Test pattern", "cmd": ["cargo", "run", "--release", "--", "--test-pattern"] },
+        { "name": "Test", "cmd": ["cargo", "test", "--release"] }
+      ]
+    }
+  ]
+}

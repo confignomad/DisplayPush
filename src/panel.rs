@@ -1,0 +1,541 @@
+// Themes as JSON: one theme with its picture in a `.displaypush` file for
+// sharing, and the list of the user's own themes in `themes.json`.
+//
+// The format is described in docs/panel-format.md. Files can come from anyone,
+// so everything read here is checked and nothing in them is ever run.
+
+use std::io::{Cursor, Read, Write};
+use std::path::Path;
+use std::sync::Arc;
+
+use egui::Color32;
+use serde::{Deserialize, Serialize};
+use zip::write::SimpleFileOptions;
+use zip::{CompressionMethod, ZipArchive, ZipWriter};
+
+use crate::picture::{self, BackImage, Picture};
+use crate::{settings, ThemeEntry, ThemeWidgets};
+
+pub const EXTENSION: &str = "displaypush";
+const FORMAT: &str = "displaypush-panel";
+const LIST_FORMAT: &str = "displaypush-themes";
+const VERSION: u32 = 1;
+const PANEL_JSON: &str = "panel.json";
+const MAX_FILE_BYTES: u64 = 50 * 1024 * 1024;
+const MAX_JSON_BYTES: u64 = 256 * 1024;
+const MAX_PICTURE_BYTES: u64 = 50 * 1024 * 1024;
+const MAX_ENTRIES: usize = 50;
+const MAX_TEXT: usize = 60;
+
+#[derive(Serialize, Deserialize)]
+struct PanelFile {
+    format: String,
+    version: u32,
+    #[serde(flatten)]
+    panel: Panel,
+}
+
+#[derive(Serialize, Deserialize)]
+struct ThemeList {
+    format: String,
+    version: u32,
+    themes: Vec<Panel>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Panel {
+    name: String,
+    /// `#RRGGBB`
+    background: String,
+    foreground: String,
+    #[serde(default)]
+    label: String,
+    #[serde(default)]
+    show: Show,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    picture: Option<Placed>,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+struct Show {
+    cpu_ring: bool,
+    cpu_percent: bool,
+    cpu_temperature: bool,
+    ram: bool,
+    clock: bool,
+    ticks: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(default)]
+struct Placed {
+    file: String,
+    zoom: f32,
+    x: f32,
+    y: f32,
+    rotate: f32,
+    darken: u8,
+}
+
+impl Default for Placed {
+    fn default() -> Self {
+        Self { file: String::new(), zoom: 1.0, x: 0.0, y: 0.0, rotate: 0.0, darken: 0 }
+    }
+}
+
+impl Panel {
+    fn from_theme(t: &ThemeEntry) -> Self {
+        let hex = |c: Color32| format!("#{:02X}{:02X}{:02X}", c.r(), c.g(), c.b());
+        let w = &t.widgets;
+        Self {
+            name: t.name.clone(),
+            background: hex(t.back),
+            foreground: hex(t.front),
+            label: w.label.clone(),
+            show: Show {
+                cpu_ring: w.show_cpu_arc,
+                cpu_percent: w.show_percent,
+                cpu_temperature: w.show_temp,
+                ram: w.show_ram,
+                clock: w.show_clock,
+                ticks: w.show_ticks,
+            },
+            picture: t.image.as_ref().map(|i| Placed {
+                file: i.picture.file.clone(),
+                zoom: i.zoom,
+                x: i.x,
+                y: i.y,
+                rotate: i.rotate,
+                darken: i.darken,
+            }),
+        }
+    }
+
+    fn into_theme(
+        self,
+        load: impl FnOnce(&str) -> Result<Picture, String>,
+    ) -> Result<ThemeEntry, String> {
+        let color = |text: &str| {
+            text.strip_prefix('#')
+                .and_then(crate::parse_hex_color)
+                .ok_or_else(|| format!("{text:?} isn't a color like #1A2B3C"))
+        };
+        let limit = picture::MAX_OFFSET;
+        let image = match self.picture {
+            Some(p) => Some(BackImage {
+                picture: Arc::new(load(&p.file)?),
+                zoom: p.zoom.clamp(*picture::ZOOM_RANGE.start(), *picture::ZOOM_RANGE.end()),
+                x: p.x.clamp(-limit, limit),
+                y: p.y.clamp(-limit, limit),
+                rotate: p.rotate.clamp(-180.0, 180.0),
+                darken: p.darken.min(picture::MAX_DARKEN),
+            }),
+            None => None,
+        };
+        Ok(ThemeEntry {
+            name: self.name,
+            front: color(&self.foreground)?,
+            back: color(&self.background)?,
+            image,
+            widgets: ThemeWidgets {
+                show_cpu_arc: self.show.cpu_ring,
+                show_percent: self.show.cpu_percent,
+                show_clock: self.show.clock,
+                show_temp: self.show.cpu_temperature,
+                show_ram: self.show.ram,
+                show_ticks: self.show.ticks,
+                label: self.label,
+            },
+            custom: true,
+        })
+    }
+}
+
+fn check_version(found: u32) -> Result<(), String> {
+    if found > VERSION {
+        return Err(String::from(
+            "it was made by a newer version of DisplayPush. Update the app first.",
+        ));
+    }
+    Ok(())
+}
+
+/// Saves one theme and its picture as a `.displaypush` file.
+pub fn export(path: &Path, theme: &ThemeEntry) -> Result<(), String> {
+    let mut panel = Panel::from_theme(theme);
+    let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+    let options = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+    let failed = |e: String| format!("Couldn't export {:?}: {e}", theme.name);
+    if let (Some(image), Some(placed)) = (&theme.image, &mut panel.picture) {
+        if image.picture.is_missing() {
+            return Err(failed("its picture is missing. Choose the picture again first.".into()));
+        }
+        let kind = image.picture.file.rsplit('.').next().unwrap_or("jpg");
+        placed.file = format!("picture.{kind}");
+        zip.start_file(placed.file.as_str(), options).map_err(|e| failed(e.to_string()))?;
+        zip.write_all(image.picture.bytes()).map_err(|e| failed(e.to_string()))?;
+    }
+    let file = PanelFile { format: FORMAT.into(), version: VERSION, panel };
+    let json = serde_json::to_string_pretty(&file).map_err(|e| failed(e.to_string()))?;
+    zip.start_file(PANEL_JSON, options).map_err(|e| failed(e.to_string()))?;
+    zip.write_all(json.as_bytes()).map_err(|e| failed(e.to_string()))?;
+    let data = zip.finish().map_err(|e| failed(e.to_string()))?.into_inner();
+    settings::write_file(path, data).map_err(|e| failed(e.to_string()))
+}
+
+/// Reads a `.displaypush` file. Nothing is saved or unpacked to disk.
+pub fn import(path: &Path) -> Result<ThemeEntry, String> {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let failed = |e: String| format!("Can't import {name}: {e}");
+    let size = std::fs::metadata(path).map_err(|e| failed(e.to_string()))?.len();
+    if size > MAX_FILE_BYTES {
+        return Err(failed(format!("it's over {} MB.", MAX_FILE_BYTES / 1024 / 1024)));
+    }
+    let data = std::fs::read(path).map_err(|e| failed(e.to_string()))?;
+    let mut theme = import_bytes(data).map_err(failed)?;
+    theme.name = tidy(&theme.name);
+    theme.widgets.label = tidy(&theme.widgets.label);
+    if theme.name.is_empty() {
+        theme.name = String::from("Imported theme");
+    }
+    Ok(theme)
+}
+
+fn import_bytes(data: Vec<u8>) -> Result<ThemeEntry, String> {
+    let mut zip = ZipArchive::new(Cursor::new(data))
+        .map_err(|_| String::from("it's damaged or isn't a DisplayPush theme."))?;
+    if zip.len() > MAX_ENTRIES {
+        return Err(String::from("it holds too many files to be a theme."));
+    }
+    for i in 0..zip.len() {
+        let entry = zip.by_index_raw(i).map_err(|_| String::from("it's damaged."))?;
+        if !entry.name().is_ok_and(|n| is_safe_path(&n)) {
+            return Err(String::from("it holds an unsafe file path."));
+        }
+    }
+    let json = read_entry(&mut zip, PANEL_JSON, MAX_JSON_BYTES)?;
+    // Check the version first: a newer file may not fit the fields below.
+    let raw: serde_json::Value =
+        serde_json::from_slice(&json).map_err(|e| format!("its {PANEL_JSON} is damaged ({e})."))?;
+    if raw["format"] != FORMAT {
+        return Err(String::from("it isn't a DisplayPush theme."));
+    }
+    check_version(raw["version"].as_u64().unwrap_or(0).try_into().unwrap_or(u32::MAX))?;
+    let file: PanelFile =
+        serde_json::from_value(raw).map_err(|e| format!("its {PANEL_JSON} is damaged ({e})."))?;
+    file.panel.into_theme(|picture| {
+        if !matches!(picture, "picture.jpg" | "picture.png") {
+            return Err(format!("{picture:?} isn't an allowed picture name."));
+        }
+        let bytes = read_entry(&mut zip, picture, MAX_PICTURE_BYTES)?;
+        Picture::from_file_bytes(bytes).map_err(|e| format!("its picture can't be used: {e}"))
+    })
+}
+
+/// Plain names, with or without folders, that can't lead anywhere else.
+fn is_safe_path(name: &str) -> bool {
+    !name.contains(['\\', ':', '\0'])
+        && !name.starts_with('/')
+        && name.split('/').all(|part| part != "..")
+}
+
+fn read_entry(
+    zip: &mut ZipArchive<Cursor<Vec<u8>>>,
+    name: &str,
+    limit: u64,
+) -> Result<Vec<u8>, String> {
+    let entry =
+        zip.by_name(name).map_err(|e| format!("{name} is missing or can't be read ({e})."))?;
+    let mut out = Vec::new();
+    // Count what really comes out: the size a file claims can be false.
+    entry
+        .take(limit + 1)
+        .read_to_end(&mut out)
+        .map_err(|e| format!("{name} is damaged ({e})."))?;
+    if out.len() as u64 > limit {
+        return Err(format!("{name} is too big."));
+    }
+    Ok(out)
+}
+
+/// One short line, without control characters.
+fn tidy(text: &str) -> String {
+    let text: String = text.chars().filter(|c| !c.is_control()).take(MAX_TEXT).collect();
+    text.trim().into()
+}
+
+/// `name`, or `name (2)` and so on if it's taken.
+pub fn free_name(name: &str, themes: &[ThemeEntry]) -> String {
+    let taken = |n: &str| themes.iter().any(|t| t.name.trim() == n.trim());
+    if !taken(name) {
+        return name.into();
+    }
+    (2..).map(|n| format!("{name} ({n})")).find(|n| !taken(n)).unwrap()
+}
+
+/// A file name Windows accepts.
+pub fn file_name(theme: &str) -> String {
+    let safe: String = theme
+        .chars()
+        .map(|c| if c.is_control() || "<>:\"/\\|?*".contains(c) { '-' } else { c })
+        .collect();
+    let safe = safe.trim_matches([' ', '.']);
+    format!("{}.{EXTENSION}", if safe.is_empty() { "theme" } else { safe })
+}
+
+/// Saves the user's own themes, pictures first, so the list never names a
+/// picture that isn't there.
+pub fn save_list(path: &Path, themes: &[ThemeEntry]) -> std::io::Result<()> {
+    let folder = picture::folder_for(path);
+    for image in themes.iter().filter_map(|t| t.image.as_ref()) {
+        image.picture.save(&folder)?;
+    }
+    let list = ThemeList {
+        format: LIST_FORMAT.into(),
+        version: VERSION,
+        themes: themes.iter().map(Panel::from_theme).collect(),
+    };
+    settings::write_file(path, serde_json::to_string_pretty(&list)?)
+}
+
+/// Loads the user's own themes. Themes saved by earlier versions are converted
+/// once, and the old file is kept as `themes.txt.backup`. The second value says
+/// what went wrong, if anything did.
+pub fn load_list(path: &Path) -> (Vec<ThemeEntry>, Option<String>) {
+    let old = path.with_file_name("themes.txt");
+    if path.exists() {
+        return match read_list(path) {
+            Ok(themes) => (themes, None),
+            Err(e) => {
+                // Saving would overwrite it, so keep a copy to repair by hand.
+                let copy = path.with_file_name("themes.json.damaged");
+                let kept = match std::fs::copy(path, &copy) {
+                    Ok(_) => format!("A copy was kept as {}.", copy.display()),
+                    Err(e) => format!("It couldn't be copied either: {e}"),
+                };
+                (Vec::new(), Some(format!("Couldn't read your themes: {e}. {kept}")))
+            }
+        };
+    }
+    if !old.is_file() {
+        return (Vec::new(), None);
+    }
+    let themes = crate::load_custom_themes(&old);
+    let result = save_list(path, &themes)
+        .and_then(|()| std::fs::rename(&old, path.with_file_name("themes.txt.backup")));
+    (themes, result.err().map(|e| format!("Couldn't convert your saved themes: {e}")))
+}
+
+fn read_list(path: &Path) -> Result<Vec<ThemeEntry>, String> {
+    let text = std::fs::read(path).map_err(|e| e.to_string())?;
+    let list: ThemeList = serde_json::from_slice(&text).map_err(|e| e.to_string())?;
+    check_version(list.version)?;
+    let folder = picture::folder_for(path);
+    list.themes
+        .into_iter()
+        .map(|p| p.into_theme(|file| Ok(Picture::load(&folder, file))))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn temp(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("displaypush-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn photo_theme(dir: &Path) -> ThemeEntry {
+        let photo = dir.join("photo.png");
+        image::RgbImage::from_fn(300, 200, |x, y| image::Rgb([x as u8, y as u8, 77]))
+            .save(&photo)
+            .unwrap();
+        let mut t = crate::EditDraft::new_blank().to_theme();
+        t.name = "Fan: \"hot\"".into();
+        t.widgets.show_ram = true;
+        t.widgets.show_ticks = false;
+        t.widgets.label = "My PC".into();
+        t.image = Some(BackImage {
+            zoom: 1.75,
+            x: -0.2,
+            y: 0.1,
+            rotate: -90.0,
+            darken: 35,
+            ..BackImage::new(Arc::new(Picture::import(&photo).unwrap()))
+        });
+        std::fs::remove_file(&photo).unwrap();
+        t
+    }
+
+    fn json(t: &ThemeEntry) -> String {
+        serde_json::to_string(&Panel::from_theme(t)).unwrap()
+    }
+
+    fn zip_of(path: &Path, files: &[(&str, &[u8])]) {
+        let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+        let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        for (name, data) in files {
+            zip.start_file(*name, options).unwrap();
+            zip.write_all(data).unwrap();
+        }
+        std::fs::write(path, zip.finish().unwrap().into_inner()).unwrap();
+    }
+
+    #[test]
+    fn exported_theme_comes_back_the_same() {
+        let dir = temp("export");
+        let theme = photo_theme(&dir);
+        let path = dir.join(file_name(&theme.name));
+        export(&path, &theme).unwrap();
+        let back = import(&path).unwrap();
+        // The JSON holds every setting, and the picture is named after its contents.
+        assert_eq!(json(&back), json(&theme));
+        assert!(
+            back.image.unwrap().picture.bytes() == theme.image.as_ref().unwrap().picture.bytes()
+        );
+        let plain = crate::built_in_themes().remove(3);
+        export(&path, &plain).unwrap();
+        assert_eq!(json(&import(&path).unwrap()), json(&plain));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn damaged_unsafe_and_huge_files_are_refused() {
+        let dir = temp("refuse");
+        let path = dir.join("bad.displaypush");
+        let why = |part: &str| {
+            let e = import(&path).err().unwrap_or_else(|| panic!("accepted, wanted {part:?}"));
+            assert!(e.contains(part), "wanted {part:?}, got {e:?}");
+        };
+        let good = r##"{"format":"displaypush-panel","version":1,"name":"A","background":"#000000","foreground":"#FFFFFF"}"##;
+        zip_of(&path, &[("panel.json", good.as_bytes())]);
+        assert!(import(&path).is_ok(), "the shortest valid file");
+
+        std::fs::write(&path, "hello").unwrap();
+        why("damaged or isn't");
+        zip_of(&path, &[("readme.txt", b"x")]);
+        why("panel.json is missing");
+        for name in ["../evil.json", "..\\evil.json", "/evil.json", "C:/evil.json", "a/../../b"] {
+            // Put the name straight into the bytes, as the writer tidies names up.
+            let stand_in = "Q".repeat(name.len());
+            zip_of(&path, &[("panel.json", good.as_bytes()), (&stand_in, b"x")]);
+            let mut bytes = std::fs::read(&path).unwrap();
+            let spots: Vec<usize> = (0..bytes.len() - name.len())
+                .filter(|i| bytes[*i..].starts_with(stand_in.as_bytes()))
+                .collect();
+            assert_eq!(spots.len(), 2, "once by the data and once in the list");
+            for at in spots {
+                bytes[at..at + name.len()].copy_from_slice(name.as_bytes());
+            }
+            std::fs::write(&path, &bytes).unwrap();
+            why("unsafe file path");
+        }
+        zip_of(&path, &[("panel.json", b"{}")]);
+        why("isn't a DisplayPush theme");
+        zip_of(&path, &[("panel.json", good.replace(":1,", ":2,").as_bytes())]);
+        why("newer version");
+        zip_of(&path, &[("panel.json", good.replace("#FFFFFF", "#é1234").as_bytes())]);
+        why("isn't a color");
+        zip_of(&path, &[("panel.json", &vec![b' '; 5_000_000])]);
+        why("too big");
+        zip_of(&path, &[("panel.json", &good.as_bytes()[..40])]);
+        why("damaged");
+
+        let with = |file: &str| {
+            good.replace('}', &format!(r#","picture":{{"file":"{file}"}}}}"#))
+        };
+        zip_of(&path, &[("panel.json", with("../../secret.png").as_bytes())]);
+        why("isn't an allowed picture name");
+        zip_of(&path, &[("panel.json", with("picture.png").as_bytes())]);
+        why("picture.png is missing");
+        zip_of(&path, &[("panel.json", with("picture.png").as_bytes()), ("picture.png", b"no")]);
+        why("picture can't be used");
+        zip_of(
+            &path,
+            &[
+                ("panel.json", with("picture.png").as_bytes()),
+                ("picture.png", &vec![0; 60_000_000]),
+            ],
+        );
+        why("too big");
+
+        // Half of a real file.
+        export(&path, &photo_theme(&dir)).unwrap();
+        let whole = std::fs::read(&path).unwrap();
+        std::fs::write(&path, &whole[..whole.len() / 2]).unwrap();
+        why("damaged");
+        // One changed byte inside the picture fails the ZIP's checksum.
+        let mut flipped = whole.clone();
+        flipped[whole.len() / 4] ^= 0xff;
+        std::fs::write(&path, &flipped).unwrap();
+        why("damaged");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn odd_values_are_brought_into_range() {
+        let dir = temp("range");
+        let path = dir.join("odd.displaypush");
+        let mut png = Cursor::new(Vec::new());
+        image::RgbImage::new(20, 20).write_to(&mut png, image::ImageOutputFormat::Png).unwrap();
+        let text = r##"{"format":"displaypush-panel","version":1,"name":"\n\t","background":"#000000",
+            "foreground":"#FFFFFF","extra":"ignored",
+            "picture":{"file":"picture.png","zoom":1e30,"x":-9,"rotate":999,"darken":255}}"##;
+        zip_of(&path, &[("panel.json", text.as_bytes()), ("picture.png", &png.into_inner())]);
+        let t = import(&path).unwrap();
+        assert_eq!(t.name, "Imported theme");
+        let i = t.image.unwrap();
+        assert_eq!((i.zoom, i.x, i.rotate, i.darken), (5.0, -2.5, 180.0, picture::MAX_DARKEN));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn old_themes_are_converted_once_with_a_backup() {
+        let dir = temp("convert");
+        let (old, new) = (dir.join("themes.txt"), dir.join("themes.json"));
+        let theme = photo_theme(&dir);
+        let i = theme.image.as_ref().unwrap();
+        i.picture.save(&picture::folder_for(&old)).unwrap();
+        // As written by the version before this one, and by the first version.
+        let text = format!(
+            "displaypush-themes v1\n\
+             theme\tPhoto\t101820\tFFB347\t111001\tMy PC\t{}\t1.75\t-0.2\t0.1\t-90\t35\n\
+             theme\tPlain\t000000\tFF0000\t10111\tX\n",
+            i.picture.file
+        );
+        std::fs::write(&old, &text).unwrap();
+        let (themes, problem) = load_list(&new);
+        assert_eq!((themes.len(), problem), (2, None));
+        assert!(!old.exists());
+        assert_eq!(std::fs::read_to_string(dir.join("themes.txt.backup")).unwrap(), text);
+        let (again, problem) = load_list(&new);
+        assert_eq!(problem, None);
+        assert_eq!(json(&again[0]), json(&ThemeEntry { name: "Photo".into(), ..theme }));
+        assert!(!again[0].image.as_ref().unwrap().picture.is_missing());
+        assert!(again[1].image.is_none() && !again[1].widgets.show_ram);
+        assert_eq!(again[1].front, Color32::from_rgb(255, 0, 0));
+
+        // A damaged list is reported and kept.
+        std::fs::write(&new, "{ oops").unwrap();
+        let (none, problem) = load_list(&new);
+        assert!(none.is_empty() && problem.unwrap().contains("themes.json.damaged"));
+        assert_eq!(std::fs::read_to_string(dir.join("themes.json.damaged")).unwrap(), "{ oops");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn names_stay_unique_and_fit_windows() {
+        let mut themes = vec![crate::built_in_themes().remove(0)];
+        themes[0].name = "Fan".into();
+        assert_eq!(free_name("Other", &themes), "Other");
+        themes.push(themes[0].clone());
+        themes[1].name = "Fan (2)".into();
+        assert_eq!(free_name("Fan", &themes), "Fan (3)");
+        assert_eq!(file_name("a/b: c?"), "a-b- c-.displaypush");
+        assert_eq!(file_name(" .. "), "theme.displaypush");
+    }
+}

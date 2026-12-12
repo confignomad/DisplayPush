@@ -1,0 +1,239 @@
+// Draws a theme into a 480x480 RGB buffer without a window.
+//
+// It runs the same `draw_round_preview` the app shows, through a private egui
+// context, then fills the resulting triangles in software. So the screen and
+// the preview can't drift apart.
+
+use std::collections::HashMap;
+
+use egui::epaint::{ImageData, Mesh, Primitive, TextureId, Vertex};
+use egui::{ColorImage, Pos2, RawInput, Rect, Vec2};
+
+use crate::sensors::Readings;
+use crate::serial::{HEIGHT, WIDTH};
+use crate::{draw_round_preview, AppConfig, ThemeEntry};
+
+pub struct Renderer {
+    ctx: egui::Context,
+    /// The font atlas and any theme pictures.
+    textures: HashMap<TextureId, ColorImage>,
+}
+
+impl Renderer {
+    pub fn new() -> Self {
+        Self { ctx: egui::Context::default(), textures: HashMap::new() }
+    }
+
+    /// RGB, 3 bytes per pixel, with the Rotate and Image flip settings applied.
+    pub fn render(&mut self, theme: &ThemeEntry, cfg: &AppConfig, data: &Readings) -> Vec<u8> {
+        // The real backlight does the dimming, so skip the preview's overlay.
+        let mut cfg = cfg.clone();
+        cfg.brightness = 255;
+        let size = Vec2::new(WIDTH as f32, HEIGHT as f32);
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+            ..Default::default()
+        };
+        let out = self.ctx.run(input, |ctx| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::none())
+                .show(ctx, |ui| draw_round_preview(ui, size.x, theme, &cfg, data));
+        });
+        for (id, delta) in &out.textures_delta.set {
+            let image = match &delta.image {
+                ImageData::Color(c) => (**c).clone(),
+                ImageData::Font(f) => ColorImage {
+                    size: f.size,
+                    pixels: f.srgba_pixels(None).collect(),
+                },
+            };
+            match delta.pos {
+                None => {
+                    self.textures.insert(*id, image);
+                }
+                Some([px, py]) => {
+                    let Some(whole) = self.textures.get_mut(id) else { continue };
+                    for y in 0..image.size[1] {
+                        for x in 0..image.size[0] {
+                            whole[(px + x, py + y)] = image[(x, y)];
+                        }
+                    }
+                }
+            }
+        }
+        let mut canvas = vec![[0.0f32; 3]; WIDTH * HEIGHT];
+        for part in self.ctx.tessellate(out.shapes, out.pixels_per_point) {
+            if let Primitive::Mesh(mesh) = part.primitive {
+                self.fill_mesh(&mut canvas, &mesh, part.clip_rect);
+            }
+        }
+        for id in &out.textures_delta.free {
+            self.textures.remove(id);
+        }
+        orient(&canvas, cfg.rotate, cfg.flip)
+    }
+
+    fn fill_mesh(&self, canvas: &mut [[f32; 3]], mesh: &Mesh, clip: Rect) {
+        let Some(texture) = self.textures.get(&mesh.texture_id) else { return };
+        for t in mesh.indices.chunks_exact(3) {
+            let [a, b, c] = [t[0], t[1], t[2]].map(|i| mesh.vertices[i as usize]);
+            let area = edge(a.pos, b.pos, c.pos);
+            if area > 0.0 {
+                fill_triangle(canvas, texture, [a, b, c], area, clip);
+            } else if area < 0.0 {
+                fill_triangle(canvas, texture, [a, c, b], -area, clip);
+            }
+        }
+    }
+}
+
+fn fill_triangle(
+    canvas: &mut [[f32; 3]],
+    texture: &ColorImage,
+    v: [Vertex; 3],
+    area: f32,
+    clip: Rect,
+) {
+    let p = v.map(|v| v.pos);
+    let min = |f: fn(Pos2) -> f32| p.iter().map(|q| f(*q)).fold(f32::MAX, f32::min);
+    let max = |f: fn(Pos2) -> f32| p.iter().map(|q| f(*q)).fold(f32::MIN, f32::max);
+    let x0 = min(|q| q.x).max(clip.min.x).max(0.0) as usize;
+    let y0 = min(|q| q.y).max(clip.min.y).max(0.0) as usize;
+    let x1 = max(|q| q.x).min(clip.max.x).clamp(0.0, WIDTH as f32).ceil() as usize;
+    let y1 = max(|q| q.y).min(clip.max.y).clamp(0.0, HEIGHT as f32).ceil() as usize;
+    let colors = v.map(|v| v.color.to_array().map(f32::from));
+    let [tw, th] = texture.size;
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let at = Pos2::new(x as f32 + 0.5, y as f32 + 0.5);
+            let w = [edge(p[1], p[2], at), edge(p[2], p[0], at), edge(p[0], p[1], at)];
+            // Neighbors share edges; this gives each edge pixel to one of
+            // them, so see-through shapes don't get seams.
+            let inside = (0..3).all(|i| {
+                w[i] > 0.0 || (w[i] == 0.0 && owns_edge(p[(i + 1) % 3], p[(i + 2) % 3]))
+            });
+            if !inside {
+                continue;
+            }
+            let w = w.map(|e| e / area);
+            let mix = |f: &dyn Fn(usize) -> f32| w[0] * f(0) + w[1] * f(1) + w[2] * f(2);
+            let tx = (mix(&|i| v[i].uv.x) * tw as f32).clamp(0.0, tw as f32 - 1.0) as usize;
+            let ty = (mix(&|i| v[i].uv.y) * th as f32).clamp(0.0, th as f32 - 1.0) as usize;
+            let texel = texture[(tx, ty)].to_array().map(f32::from);
+            let src = |c: usize| mix(&|i| colors[i][c]) * texel[c] / 255.0;
+            // egui colors are premultiplied by alpha.
+            let keep = 1.0 - src(3) / 255.0;
+            let dst = &mut canvas[y * WIDTH + x];
+            for c in 0..3 {
+                dst[c] = (src(c) + dst[c] * keep).min(255.0);
+            }
+        }
+    }
+}
+
+fn edge(a: Pos2, b: Pos2, p: Pos2) -> f32 {
+    (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x)
+}
+
+fn owns_edge(a: Pos2, b: Pos2) -> bool {
+    b.y < a.y || (b.y == a.y && b.x > a.x)
+}
+
+/// Rotates clockwise, then flips (0 none, 1 horizontal, 2 vertical, 3 both).
+fn orient(canvas: &[[f32; 3]], rotate: i32, flip: u8) -> Vec<u8> {
+    let (mx, my) = (WIDTH - 1, HEIGHT - 1);
+    let mut out = Vec::with_capacity(WIDTH * HEIGHT * 3);
+    for y in 0..HEIGHT {
+        for x in 0..WIDTH {
+            let x = if flip & 1 != 0 { mx - x } else { x };
+            let y = if flip & 2 != 0 { my - y } else { y };
+            let (sx, sy) = match rotate {
+                90 => (y, mx - x),
+                180 => (mx - x, my - y),
+                270 => (my - y, x),
+                _ => (x, y),
+            };
+            out.extend(canvas[sy * WIDTH + sx].map(|c| c.round() as u8));
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pixel(rgb: &[u8], x: usize, y: usize) -> [u8; 3] {
+        let i = (y * WIDTH + x) * 3;
+        [rgb[i], rgb[i + 1], rgb[i + 2]]
+    }
+
+    #[test]
+    fn theme_fills_the_circle_and_leaves_corners_black() {
+        let mut theme = crate::built_in_themes().remove(0);
+        theme.widgets.show_ram = true;
+        theme.widgets.show_clock = true;
+        let data = Readings { cpu: Some(42.0), ram: Some(37.0), cpu_temp_c: Some(58.0) };
+        let rgb = Renderer::new()
+            .render(&theme, &AppConfig::default(), &data);
+        assert_eq!(rgb.len(), WIDTH * HEIGHT * 3);
+        assert_eq!(pixel(&rgb, 0, 0), [0, 0, 0]);
+        let back = [theme.back.r(), theme.back.g(), theme.back.b()];
+        assert_eq!(pixel(&rgb, 240, 100), back);
+        let front = [theme.front.r(), theme.front.g(), theme.front.b()];
+        assert!(rgb.chunks_exact(3).filter(|p| *p == front).count() > 5000);
+        if let Ok(path) = std::env::var("DISPLAYPUSH_SAMPLE_PNG") {
+            image::RgbImage::from_raw(WIDTH as u32, HEIGHT as u32, rgb)
+                .unwrap()
+                .save(path)
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn picture_sits_behind_the_readings() {
+        let dir = std::env::temp_dir().join(format!("displaypush-back-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("p.png");
+        image::RgbImage::from_fn(480, 480, |_, y| {
+            image::Rgb(if y < 240 { [0, 200, 0] } else { [0, 0, 200] })
+        })
+        .save(&path)
+        .unwrap();
+        let picture = crate::picture::Picture::import(&path).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        let mut theme = crate::built_in_themes().remove(0);
+        theme.image = Some(crate::picture::BackImage::new(std::sync::Arc::new(picture)));
+        let mut renderer = Renderer::new();
+        let mut draw = |theme: &ThemeEntry| {
+            renderer.render(theme, &AppConfig::default(), &Readings::default())
+        };
+        let rgb = draw(&theme);
+        let near = |a: [u8; 3], b: [u8; 3]| a.iter().zip(b).all(|(a, b)| a.abs_diff(b) < 12);
+        assert!(near(pixel(&rgb, 240, 100), [0, 200, 0]), "{:?}", pixel(&rgb, 240, 100));
+        assert!(near(pixel(&rgb, 240, 445), [0, 0, 200]), "{:?}", pixel(&rgb, 240, 445));
+        assert_eq!(pixel(&rgb, 0, 0), [0, 0, 0]);
+        let front = [theme.front.r(), theme.front.g(), theme.front.b()];
+        assert!(rgb.chunks_exact(3).any(|p| p == front), "readings are on top");
+        // Moving it must show on the next frame.
+        theme.image.as_mut().unwrap().rotate = 180.0;
+        assert!(near(pixel(&draw(&theme), 240, 100), [0, 0, 200]));
+    }
+
+    #[test]
+    fn rotate_and_flip_move_the_top_left_pixel() {
+        let mut canvas = vec![[0.0; 3]; WIDTH * HEIGHT];
+        canvas[0] = [255.0; 3];
+        let lit = |rotate, flip| {
+            let out = orient(&canvas, rotate, flip);
+            let i = out.iter().position(|b| *b == 255).unwrap() / 3;
+            (i % WIDTH, i / WIDTH)
+        };
+        assert_eq!(lit(0, 0), (0, 0));
+        assert_eq!(lit(90, 0), (479, 0));
+        assert_eq!(lit(180, 0), (479, 479));
+        assert_eq!(lit(270, 0), (0, 479));
+        assert_eq!(lit(0, 1), (479, 0));
+        assert_eq!(lit(0, 2), (0, 479));
+    }
+}

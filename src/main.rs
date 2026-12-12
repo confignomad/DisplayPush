@@ -10,6 +10,8 @@ mod sensors;
 mod serial;
 mod settings;
 mod speed;
+#[cfg(windows)]
+mod tray;
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
@@ -81,6 +83,8 @@ struct AppConfig {
     /// Clockwise degrees: 0, 90, 180 or 270.
     rotate: i32,
     fahrenheit: bool,
+    /// Closing the window leaves the app running in the tray.
+    keep_running: bool,
     /// Added to the normal one-second update interval.
     extra_delay_ms: u32,
     theme_index: usize,
@@ -93,6 +97,7 @@ impl Default for AppConfig {
             flip: 0,
             rotate: 0,
             fahrenheit: false,
+            keep_running: true,
             extra_delay_ms: 0,
             theme_index: 0,
         }
@@ -128,10 +133,16 @@ struct App {
     sensors: sensors::Sensors,
     screenshot: Option<ScreenshotRequest>,
     pusher: pusher::Pusher,
+    /// Missing if Windows wouldn't add the icon. Closing then quits.
+    #[cfg(windows)]
+    tray: Option<tray::Tray>,
 }
 
 // How often Device Manager re-lists the COM ports (catches unplug/replug).
 const PORT_REFRESH: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// How often the window redraws with nobody touching it.
+const REDRAW: std::time::Duration = std::time::Duration::from_millis(100);
 
 struct ScreenshotRequest {
     path: PathBuf,
@@ -178,6 +189,8 @@ impl App {
                 saved: false,
             }),
             pusher: pusher::Pusher::new(sensors.clone()),
+            #[cfg(windows)]
+            tray: None,
             sensors,
         }
     }
@@ -1007,6 +1020,25 @@ impl App {
                     ui.add(egui::Slider::new(&mut self.cfg.extra_delay_ms, 0..=5000).suffix(" ms"));
                 });
             });
+        ui.add_space(12.0);
+        Frame::none()
+            .fill(PANEL_BG)
+            .rounding(Rounding::same(14.0))
+            .inner_margin(egui::Margin::same(20.0))
+            .show(ui, |ui| {
+                ui.label(RichText::new("When I close the window").size(14.0).color(TEXT));
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut self.cfg.keep_running, true, "Keep running");
+                    ui.selectable_value(&mut self.cfg.keep_running, false, "Quit");
+                });
+                let text = if self.cfg.keep_running {
+                    "The screen stays on. DisplayPush moves to the tray by the clock: click its icon to open it, or right-click and pick Quit."
+                } else {
+                    "DisplayPush closes and the screen goes black."
+                };
+                ui.label(RichText::new(text).color(TEXT_DIM).size(12.0));
+            });
     }
 
     fn page_about(&mut self, ui: &mut Ui) {
@@ -1052,6 +1084,28 @@ impl App {
                         ui.end_row();
                     });
             });
+    }
+}
+
+impl App {
+    /// Closing the window hides it, unless Quit was picked or it's turned off.
+    #[cfg(windows)]
+    fn check_close(&mut self, ctx: &egui::Context) {
+        if !self.cfg.keep_running || !ctx.input(|i| i.viewport().close_requested()) {
+            return;
+        }
+        if self.tray.as_ref().is_none_or(tray::Tray::quitting) {
+            return;
+        }
+        ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+        // Nothing runs here while hidden, so save now rather than in a second.
+        let text = self.settings_text();
+        if let Err(e) = self.saver.flush(text) {
+            self.note_save("settings", Err(e));
+        }
+        if let Some(tray) = &self.tray {
+            tray.hide_window();
+        }
     }
 }
 
@@ -1105,9 +1159,14 @@ impl eframe::App for App {
         self.check_files(ctx);
         self.import_window(ctx);
         self.delete_window(ctx);
-        ctx.request_repaint();
+        #[cfg(windows)]
+        self.check_close(ctx);
+        // Mouse and keys redraw right away by themselves. This is for readings,
+        // and drawing nonstop would keep a processor core busy.
+        ctx.request_repaint_after(REDRAW);
 
         if let Some(shot) = self.screenshot.as_mut() {
+            ctx.request_repaint();
             if shot.saved {
                 return;
             }
@@ -1426,6 +1485,20 @@ fn main() -> Result<(), eframe::Error> {
     }
 
     let is_shot = screenshot.is_some();
+    #[cfg(windows)]
+    let only = if is_shot {
+        None
+    } else if let Some(only) = tray::OnlyCopy::claim() {
+        Some(only)
+    } else {
+        if theme_file.is_some() {
+            rfd::MessageDialog::new()
+                .set_title("DisplayPush")
+                .set_description("DisplayPush is already open. Use Import in its Theme Shop to add this theme.")
+                .show();
+        }
+        return Ok(());
+    };
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([1280.0, 820.0])
         .with_min_inner_size([1280.0, 820.0])
@@ -1452,6 +1525,13 @@ fn main() -> Result<(), eframe::Error> {
             // ensure the context repaints while unfocused
             cc.egui_ctx.request_repaint();
             let mut app = App::new(screenshot);
+            #[cfg(windows)]
+            if let Some(only) = only {
+                match tray::Tray::new(cc, only) {
+                    Ok(tray) => app.tray = Some(tray),
+                    Err(e) => eprintln!("No tray icon: {e}"),
+                }
+            }
             if let Some(p) = initial_page {
                 app.page = p;
                 let built = app.themes.len();

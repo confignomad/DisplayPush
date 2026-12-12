@@ -94,6 +94,13 @@ Part 1, move and resize:
 - [x] Deleting a theme asks first
 - [ ] Ron builds a panel from an empty canvas, and the screen matches the preview
 
+Keeps running in the tray (added by Ron on December 12, 2026):
+
+- [x] Closing the window hides it, and the screen keeps updating (tested on the real screen)
+- [x] Opens from the tray or by starting the app again; only one copy runs
+- [x] About 1% of one processor core while hidden
+- [x] Ron confirmed it: the screen stays live, and Quit closes the app
+
 Part 2, style each item (fonts, weight, color, alignment): not started.
 Part 3, gradients, palettes and colors that follow a value: not started.
 

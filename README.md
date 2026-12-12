@@ -45,6 +45,20 @@ DisplayPush remembers your settings and the chosen theme. They're saved with you
 `%APPDATA%\DisplayPush` (`settings.txt`, `themes.json` and the `images` folder). To start fresh, close the app and
 delete that folder.
 
+## Keep the screen running
+
+Closing the window doesn't stop the screen. DisplayPush moves to the tray by the clock and keeps
+sending live readings.
+
+- **Open the window again:** click the DisplayPush icon in the tray, or start DisplayPush again.
+  Windows may keep the icon behind the **^** arrow; drag it next to the clock to always see it.
+- **Quit:** right-click the icon and pick **Quit**. The screen goes black, so it can't show old
+  readings as if they were live.
+- **Quit when the window closes instead:** open **Settings** and click **Quit** under **When I
+  close the window**.
+
+Quit DisplayPush before you build it again. Windows can't replace the program while it's running.
+
 ## Design your own theme
 
 1. Open **Theme Editor** for a new theme. To change one of yours, click **Edit** on it in

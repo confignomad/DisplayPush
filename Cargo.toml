@@ -24,3 +24,6 @@ lto = "thin"
 
 [target."cfg(windows)".dependencies]
 winreg = { version = "0.56.0", features = ["chrono"] }
+raw-window-handle = "0.6.2"
+tray-icon = { version = "0.28.0", default-features = false }
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }

@@ -65,6 +65,16 @@ struct Shared {
     generation: u64,
     /// Key of a video that couldn't be played. Its still picture is shown.
     failed_video: Option<String>,
+    /// The PC sleeps or the app quits, so the screen is switched off. `mode` keeps what to go back to.
+    asleep: bool,
+    /// It's really off now, or that failed. Either way, done trying.
+    switched_off: bool,
+}
+
+impl Shared {
+    fn is_on(&self) -> bool {
+        self.status.mode != Mode::Off && !self.asleep
+    }
 }
 
 #[derive(Clone)]
@@ -116,6 +126,8 @@ impl Pusher {
             draw_once: false,
             generation: 0,
             failed_video: None,
+            asleep: false,
+            switched_off: false,
         })));
         let (tx, rx) = sync_channel(FRAME_QUEUE_SIZE);
         let draw = pusher.clone();
@@ -167,13 +179,48 @@ impl Pusher {
         s.generation += 1;
     }
 
-    /// Stops and waits for the screen to go blank, for use on exit.
+    /// Stops and waits for the screen to go blank.
+    #[cfg(test)]
     pub fn stop_and_wait(&self, limit: Duration) {
         self.stop();
         let start = Instant::now();
         while self.status().link.is_some() && start.elapsed() < limit {
             std::thread::sleep(TICK);
         }
+    }
+
+    /// The PC is about to sleep or shut down, or the app quits: switches the
+    /// screen off and waits for it.
+    pub fn sleep(&self, limit: Duration) {
+        {
+            let mut s = self.lock();
+            s.asleep = true;
+            s.switched_off = false;
+            s.status.shown = false;
+            s.draw_once = false;
+            s.generation += 1;
+        }
+        let start = Instant::now();
+        while !self.lock().switched_off && start.elapsed() < limit {
+            std::thread::sleep(TICK);
+        }
+    }
+
+    /// The PC is back, so the screen goes back to what it did.
+    #[cfg(windows)]
+    pub fn wake(&self) {
+        let mut s = self.lock();
+        if !s.asleep {
+            return; // Windows can say it twice
+        }
+        s.asleep = false;
+        // These two don't draw by themselves, and the screen is black now.
+        s.draw_once = matches!(s.status.mode, Mode::Paused | Mode::Single);
+    }
+
+    #[cfg(all(windows, test))]
+    pub fn is_asleep(&self) -> bool {
+        self.lock().asleep
     }
 
     fn draw_loop(&self, tx: SyncSender<(u64, Frame)>, mut renderer: Renderer, sensors: Sensors) {
@@ -186,6 +233,7 @@ impl Pusher {
                 let interval =
                     FRAME_INTERVAL + Duration::from_millis(cfg.extra_delay_ms as u64);
                 let due = s.status.mode == Mode::Live
+                    && !s.asleep
                     && s.status.link.is_some()
                     && last.is_none_or(|t| t.elapsed() >= interval);
                 if !s.draw_once && !due {
@@ -231,15 +279,35 @@ impl Pusher {
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => return,
             }
-            let (mode, brightness) = {
+            let (on, asleep, brightness) = {
                 let s = self.lock();
-                (s.status.mode, s.scene.as_ref().map(|(_, c)| c.brightness))
+                (s.is_on(), s.asleep, s.scene.as_ref().map(|(_, c)| c.brightness))
             };
 
-            if mode == Mode::Off {
+            if !on {
                 frame = None;
                 shown = false;
                 on_screen = None;
+                if asleep {
+                    if self.lock().switched_off {
+                        continue;
+                    }
+                    playing = None;
+                    let result = match conn.take() {
+                        Some(c) => c.switch_off(),
+                        // Without a theme, the window never opened.
+                        None if brightness.is_some() => serial::switch_off(),
+                        None => Ok(()),
+                    };
+                    let mut s = self.lock();
+                    s.status.message = match result {
+                        Ok(()) => String::from("The screen is switched off."),
+                        Err(e) => format!("The screen couldn't be switched off: {e}"),
+                    };
+                    s.status.link = None;
+                    s.switched_off = true;
+                    continue;
+                }
                 if let Some(mut c) = conn.take() {
                     let stopped = match playing.take() {
                         Some(_) => c.stop_video(),
@@ -324,7 +392,7 @@ impl Pusher {
                     let mut s = self.lock();
                     s.status.frames_sent += 1;
                     s.status.partial_sent += u64::from(partial);
-                    if s.status.mode != Mode::Off && !s.draw_once {
+                    if s.is_on() && !s.draw_once {
                         s.status.shown = true;
                     }
                 } else if last_io.elapsed() >= PING {
@@ -399,7 +467,7 @@ impl Pusher {
         let wanted = || {
             let s = self.lock();
             let now = s.scene.as_ref().and_then(|(theme, cfg)| ForScreen::of(theme, cfg));
-            s.status.mode != Mode::Off && now.is_some_and(|v| v.key() == key)
+            s.is_on() && now.is_some_and(|v| v.key() == key)
         };
         let mut last_io = Instant::now();
         let made = video.make(&mut |part| {
@@ -430,7 +498,7 @@ impl Pusher {
     /// Sleeps, but returns early when Stop is pressed.
     fn wait_while_on(&self, time: Duration) {
         let start = Instant::now();
-        while start.elapsed() < time && self.status().mode != Mode::Off {
+        while start.elapsed() < time && self.lock().is_on() {
             std::thread::sleep(TICK);
         }
     }
@@ -635,6 +703,17 @@ mod tests {
         let s = p.status();
         println!("30 s of playing: {} updates", s.frames_sent - before.frames_sent);
         assert_eq!(s.frames_sent - s.partial_sent, 1, "only the first is a full one");
+        // A playing video has to stop and switch off before the PC sleeps.
+        #[cfg(windows)]
+        {
+            let start = Instant::now();
+            p.sleep(Duration::from_millis(1800));
+            println!("video switched off after {:.2}s", start.elapsed().as_secs_f32());
+            assert_eq!(p.status().message, "The screen is switched off.", "not in time");
+            std::thread::sleep(Duration::from_secs(6));
+            p.wake();
+            assert!(show("after sleep", &long) < 25.0, "must not be stored twice");
+        }
         show("plain theme", &plain);
         assert!(show("long clip again", &long) < 6.0, "must not be stored twice");
         p.stop_and_wait(Duration::from_secs(10));
@@ -697,7 +776,7 @@ mod tests {
             let start = Instant::now();
             while !done(&p.status()) {
                 let s = p.status();
-                assert!(start.elapsed() < Duration::from_secs(20), "{what}: {}", s.message);
+                assert!(start.elapsed() < Duration::from_secs(30), "{what}: {}", s.message);
                 std::thread::sleep(TICK);
             }
             println!("{what}: ok after {:.1}s", start.elapsed().as_secs_f32());
@@ -726,8 +805,23 @@ mod tests {
         std::thread::sleep(Duration::from_secs(2));
         assert_eq!(p.status().frames_sent, held, "paused must hold the frame");
 
+        // Sleep switches it off, and waking brings it back.
+        #[cfg(windows)]
+        {
+            let start = Instant::now();
+            p.sleep(Duration::from_millis(1800));
+            println!("switched off after {:.2}s", start.elapsed().as_secs_f32());
+            assert_eq!(p.status().message, "The screen is switched off.", "not in time");
+            std::thread::sleep(Duration::from_secs(6));
+            assert!(p.status().link.is_none(), "must stay off");
+            assert!(serial::scan().unwrap().iter().all(|s| s.state == serial::PortState::Asleep));
+            p.wake();
+            wait("wake while paused", &|s| s.shown && s.frames_sent == held + 1);
+            assert_eq!(p.status().mode, Mode::Paused);
+        }
+
         p.start();
-        wait("resume", &|s| s.frames_sent > held);
+        wait("resume", &|s| s.frames_sent > held + 1);
         p.stop();
         wait("stop", &|s| s.link.is_none());
         println!("{}", p.status().message);

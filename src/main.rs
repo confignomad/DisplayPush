@@ -14,6 +14,8 @@ mod media;
 mod palettes;
 mod panel;
 mod picture;
+#[cfg(windows)]
+mod power;
 mod pusher;
 mod render;
 mod sensors;
@@ -222,6 +224,10 @@ impl App {
         );
         let saver = settings::Saver::new(settings_path, settings::to_text(&cfg, &all));
         let pusher = pusher::Pusher::new(sensors.clone());
+        #[cfg(windows)]
+        if screenshot.is_none() {
+            power::watch(pusher.clone());
+        }
         if cfg.screen_on && screenshot.is_none() {
             pusher.start();
         }
@@ -1426,8 +1432,11 @@ impl App {
 
 impl eframe::App for App {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        // Don't leave a frozen reading on the screen.
-        self.pusher.stop_and_wait(std::time::Duration::from_secs(4));
+        // Don't leave a frozen reading on the screen. Switched off, it also
+        // can't get stuck if the PC sleeps later.
+        if self.screenshot.is_none() {
+            self.pusher.sleep(std::time::Duration::from_secs(4));
+        }
         if self.screenshot.is_none() {
             let text = self.settings_text();
             if let Err(e) = self.saver.flush(text) {

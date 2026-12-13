@@ -33,10 +33,20 @@ sending live readings.
 
 - **Open the window again:** click the DisplayPush icon in the tray, or start DisplayPush again.
   Windows may keep the icon behind the **^** arrow; drag it next to the clock to always see it.
-- **Quit:** right-click the icon and pick **Quit**. The screen goes black, so it can't show old
-  readings as if they were live.
+- **Quit:** right-click the icon and pick **Quit**. The screen switches off, so it can't show
+  old readings as if they were live. It needs 10 to 15 seconds to start the next time.
 - **Quit when the window closes instead:** open **Settings** and click **Quit** under **When I
   close the window**.
+
+### Sleep and shutdown
+
+When the PC sleeps or shuts down, or you quit DisplayPush, the screen switches off. It would otherwise
+keep showing old readings, and its USB connection gets stuck if it's on while the PC sleeps. After
+sleep, your theme comes back by itself. The screen needs 10 to 15 seconds to start.
+
+**If the screen is stuck:** when DisplayPush says so, the screen needs to lose power for a moment. Unplug it
+for 10 seconds. If it's connected inside the PC, shut down, switch off the power supply at the back,
+wait 30 seconds and start again.
 
 ### Start with Windows
 

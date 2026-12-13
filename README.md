@@ -37,6 +37,7 @@ never a made-up or old number.
 - Brightness, rotation and flip
 - Reconnects by itself if the screen drops off
 - Keeps running from the tray, and can start with Windows
+- Switches off when the PC sleeps or shuts down, and comes back after sleep
 
 ![The theme editor with a GPU ring selected](assets/editor.png)
 

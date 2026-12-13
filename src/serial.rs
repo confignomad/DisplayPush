@@ -15,6 +15,10 @@
 //   * Partial updates (UPDATE_BITMAP, 3-byte pixels, a 5-byte header on each
 //     row, the EF 69 ending): the same RevisionC.cs. A row's header holds its
 //     start pixel, counted with our 480-pixel width instead of 800.
+//   * Switching off (SWITCH_OFF, after STOP_MEDIA): command numbers described in
+//     github.com/mathoudebine/turing-smart-screen-python (GPL-3.0). Only those
+//     facts were used, no code. On the real screen, 2026-12-12: the awake port
+//     goes away after 3 s, and opening the sleep port brings it back in 7 s.
 //   * 23-byte reply starting with "chs_": read from the real screen.
 
 use std::io::ErrorKind;
@@ -34,6 +38,8 @@ const PRE_UPDATE: [u8; 7] = [0x86, 0xef, 0x69, 0x00, 0x00, 0x00, 0x01];
 // Followed by the level byte.
 const SET_BRIGHTNESS: [u8; 10] = [0x7b, 0xef, 0x69, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00];
 const QUERY_STATUS: [u8; 7] = [0xcf, 0xef, 0x69, 0x00, 0x00, 0x00, 0x01];
+const STOP_MEDIA: [u8; 7] = [0x96, 0xef, 0x69, 0x00, 0x00, 0x00, 0x01];
+const SWITCH_OFF: [u8; 7] = [0x83, 0xef, 0x69, 0x00, 0x00, 0x00, 0x01];
 const UPDATE_BITMAP: [u8; 5] = [0xcc, 0xef, 0x69, 0x00, 0x00]; // + 2-byte size, 3 zeros, 4-byte count
 const UPDATE_END: [u8; 2] = [0xef, 0x69];
 /// The documented size field is 2 bytes, so bigger areas go out in strips.
@@ -50,7 +56,10 @@ const REPLY_GAP: Duration = Duration::from_millis(30);
 const HELLO_REPLY_LEN: usize = 23;
 const HELLO_TRIES: u32 = 5;
 const READ_TIMEOUT: Duration = Duration::from_secs(1);
-const WAKE_TIMEOUT: Duration = Duration::from_secs(15);
+/// It starts in about 7 seconds, but ignores the signal while it's still
+/// switching off. So after this long, signal again.
+const WAKE_AGAIN: Duration = Duration::from_secs(9);
+const WAKE_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PortState {
@@ -123,7 +132,15 @@ fn open(name: &str) -> Result<Box<dyn SerialPort>, String> {
         .dtr_on_open(true)
         .open()
         .map_err(|e| {
-            format!("Can't open {name}: {e}. If another program is using the screen, close it.")
+            // "No device" is also what Windows' "access denied" turns into. Any
+            // other error means the screen's USB side is stuck, which happened
+            // after the PC slept (2026-12-12). Cutting its power gets it going again.
+            let fix = match e.kind() {
+                serialport::ErrorKind::NoDevice => "If another program is using the screen, close it.",
+                _ => "The screen is stuck. Unplug it for 10 seconds. If it's inside the PC, shut down and \
+                      switch off the power supply for 30 seconds.",
+            };
+            format!("Can't open {name}: {}. {fix}", e.to_string().trim_end_matches(['.', '\r', '\n', ' ']))
         })?;
     port.write_request_to_send(true)
         .map_err(|e| format!("Can't set RTS on {name}: {e}"))?;
@@ -186,14 +203,21 @@ fn hello(port: &mut dyn SerialPort, log: &mut dyn FnMut(String)) -> Result<Strin
 }
 
 fn wake(asleep: &ScreenPort, log: &mut dyn FnMut(String)) -> Result<ScreenPort, String> {
-    log(format!("Only the sleep port is here. Opening {} to wake it...", asleep.port));
+    log(format!("Switching the screen on through {}. This takes about 10 seconds...", asleep.port));
     // Opening is the wake signal. The port may vanish while we hold it.
-    let held = open(&asleep.port)?;
-    std::thread::sleep(Duration::from_secs(1));
-    drop(held);
+    let signal = || {
+        let held = open(&asleep.port)?;
+        std::thread::sleep(Duration::from_secs(1));
+        drop(held);
+        Ok::<_, String>(Instant::now())
+    };
+    let mut signaled = signal()?;
 
     let start = Instant::now();
     while start.elapsed() < WAKE_TIMEOUT {
+        if signaled.elapsed() > WAKE_AGAIN {
+            signaled = signal()?;
+        }
         if let Some(p) = awake_port()? {
             log(format!("Awake after {:.1}s on {}", start.elapsed().as_secs_f32(), p.port));
             // Let Windows finish setting up the new port.
@@ -246,15 +270,7 @@ pub fn connect(log: &mut dyn FnMut(String)) -> Result<Connection, String> {
     log(format!("Opening {} at {BAUD} baud...", info.port));
     let mut port = open(&info.port)?;
     let reply = hello(port.as_mut(), log)?;
-    Ok(Connection {
-        port,
-        info,
-        reply,
-        updates: 0,
-        write_size: BLOCK * 64,
-        write_time: Duration::ZERO,
-        ignored: 0,
-    })
+    Ok(Connection::new(port, info, reply))
 }
 
 /// Connect, then release the port again.
@@ -263,7 +279,41 @@ pub fn probe(log: &mut dyn FnMut(String)) -> Result<(ScreenPort, String), String
     Ok((c.info, c.reply))
 }
 
+/// Switches off a screen that nothing is connected to. Does nothing if it's
+/// off already or another program has it.
+pub fn switch_off() -> Result<(), String> {
+    let Some(info) = awake_port()? else { return Ok(()) };
+    let port = open(&info.port)?;
+    Connection::new(port, info, String::new()).switch_off()
+}
+
 impl Connection {
+    fn new(port: Box<dyn SerialPort>, info: ScreenPort, reply: String) -> Self {
+        Self {
+            port,
+            info,
+            reply,
+            updates: 0,
+            write_size: BLOCK * 64,
+            write_time: Duration::ZERO,
+            ignored: 0,
+        }
+    }
+
+    /// Switches the screen off completely, so it leaves the USB bus. Its
+    /// connection would get stuck if the PC slept with it on. `connect`
+    /// switches it on again.
+    pub fn switch_off(mut self) -> Result<(), String> {
+        self.set_brightness(0)?; // dark right away
+        self.stop_video()?;
+        self.write(&pad_command(&STOP_MEDIA))?;
+        std::thread::sleep(Duration::from_millis(200));
+        self.write(&pad_command(&SWITCH_OFF))?;
+        // Closing the port at once could drop the last command.
+        std::thread::sleep(Duration::from_millis(200));
+        Ok(())
+    }
+
     /// 0 (dark) to 255 (full).
     pub fn set_brightness(&mut self, level: u8) -> Result<(), String> {
         let mut command = SET_BRIGHTNESS.to_vec();

@@ -43,6 +43,8 @@ pub const HEIGHT: usize = 480;
 const FRAME_BYTES: usize = WIDTH * HEIGHT * 4;
 const STATUS_TRIES: u32 = 3;
 const STATUS_REPLY_MAX: usize = 1024;
+/// Listings are padded with zeros far past the size of a status reply.
+const LONG_REPLY_MAX: usize = 256 * 1024;
 /// A reply is over once the line has been quiet this long.
 const REPLY_GAP: Duration = Duration::from_millis(30);
 const HELLO_REPLY_LEN: usize = 23;
@@ -275,7 +277,7 @@ impl Connection {
         // (seen on the real screen, 2026-12-12). One miss isn't a lost screen.
         for _ in 0..STATUS_TRIES {
             self.write(&pad_command(&QUERY_STATUS))?;
-            let reply = printable(&read_until_quiet(self.port.as_mut())?);
+            let reply = printable(&read_until_quiet(self.port.as_mut(), READ_TIMEOUT, STATUS_REPLY_MAX)?);
             if !reply.is_empty() {
                 return Ok(reply);
             }
@@ -296,7 +298,7 @@ impl Connection {
         self.write(&pad_command(&command))?;
         self.write(&frame_payload(&to_bgrx(rgb)))?;
         self.write(&pad_command(&PRE_UPDATE))?;
-        let pixels = printable(&read_until_quiet(self.port.as_mut())?);
+        let pixels = printable(&read_until_quiet(self.port.as_mut(), READ_TIMEOUT, STATUS_REPLY_MAX)?);
         let status = self.ping()?;
         if status.contains("needReSend:1") {
             return Err(String::from("the screen asked for the frame again"));
@@ -333,6 +335,36 @@ impl Connection {
             self.updates += 1;
         }
         Ok(())
+    }
+
+    // The pieces video.rs builds on.
+
+    pub fn send_command(&mut self, command: &[u8]) -> Result<(), String> {
+        self.write(&pad_command(command))
+    }
+
+    pub fn send_data(&mut self, data: &[u8]) -> Result<(), String> {
+        self.write(&frame_payload(data))
+    }
+
+    /// What the screen says within `wait`, or "" if it says nothing.
+    pub fn listen(&mut self, wait: Duration) -> Result<String, String> {
+        Ok(printable(&read_until_quiet(self.port.as_mut(), wait, LONG_REPLY_MAX)?))
+    }
+
+    /// Sends one command and returns only the reply to it.
+    pub fn ask(&mut self, command: &[u8], wait: Duration) -> Result<String, String> {
+        self.port
+            .clear(ClearBuffer::Input)
+            .map_err(|e| format!("Can't flush input: {e}"))?;
+        self.send_command(command)?;
+        self.listen(wait)
+    }
+
+    /// What goes out before a whole picture on top of a video.
+    pub fn begin_picture(&mut self) -> Result<(), String> {
+        self.send_command(&PRE_UPDATE)?;
+        self.write(&START_DISPLAY)
     }
 
     fn write(&mut self, bytes: &[u8]) -> Result<(), String> {
@@ -379,8 +411,9 @@ fn to_bgrx(rgb: &[u8]) -> Vec<u8> {
         .collect()
 }
 
-/// Reads one reply: waits for the first byte, then until the line goes quiet.
-fn read_until_quiet(port: &mut dyn SerialPort) -> Result<Vec<u8>, String> {
+/// Reads one reply: waits up to `wait` for the first byte, then until the line
+/// goes quiet or `most` bytes are in.
+fn read_until_quiet(port: &mut dyn SerialPort, wait: Duration, most: usize) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     let mut buf = [0u8; STATUS_REPLY_MAX];
     let mut quiet_since = Instant::now();
@@ -389,17 +422,17 @@ fn read_until_quiet(port: &mut dyn SerialPort) -> Result<Vec<u8>, String> {
             .bytes_to_read()
             .map_err(|e| format!("Read failed: {e}"))? as usize;
         if waiting > 0 {
-            let want = waiting.min(STATUS_REPLY_MAX - out.len());
+            let want = waiting.min(buf.len()).min(most - out.len());
             let n = port
                 .read(&mut buf[..want])
                 .map_err(|e| format!("Read failed: {e}"))?;
             out.extend_from_slice(&buf[..n]);
             quiet_since = Instant::now();
-            if out.len() >= STATUS_REPLY_MAX {
+            if out.len() >= most {
                 return Ok(out);
             }
         }
-        let limit = if out.is_empty() { READ_TIMEOUT } else { REPLY_GAP };
+        let limit = if out.is_empty() { wait } else { REPLY_GAP };
         if quiet_since.elapsed() >= limit {
             return Ok(out);
         }
@@ -477,7 +510,7 @@ pub fn run_probe_cli() -> i32 {
     }
 }
 
-/// What the Device Manager page shows. Serial work runs on short-lived
+/// What Settings shows about the connected screen. Serial work runs on short-lived
 /// threads so a slow port can't freeze the window.
 #[derive(Clone, Default)]
 pub struct LinkStatus {

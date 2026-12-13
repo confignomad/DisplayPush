@@ -14,8 +14,9 @@ use serde::{Deserialize, Serialize};
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
-use crate::layout::{self, Align, Classic, Item, Kind, Source, TimeStyle};
-use crate::picture::{self, BackImage, Picture};
+use crate::clip::{self, Clip};
+use crate::layout::{self, Align, Classic, Item, Kind, Levels, Paint, Source, TimeStyle};
+use crate::picture::{self, BackImage, Fade, Picture};
 use crate::{settings, ThemeEntry};
 
 pub const EXTENSION: &str = "displaypush";
@@ -30,6 +31,7 @@ const MAX_PICTURE_BYTES: u64 = 50 * 1024 * 1024;
 const MAX_ENTRIES: usize = 50;
 /// The background and picture items together.
 const MAX_PICTURES: usize = 20;
+const VIDEO: &str = "video.mp4";
 const MAX_TEXT: usize = 60;
 
 #[derive(Serialize, Deserialize)]
@@ -54,6 +56,8 @@ struct Panel {
     background: String,
     foreground: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    background_fade: Option<PanelFade>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     picture: Option<Placed>,
     /// Bottom layer first.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -64,6 +68,20 @@ struct Panel {
     /// Version 1 only.
     #[serde(default, skip_serializing)]
     show: Show,
+}
+
+#[derive(Serialize, Deserialize)]
+struct PanelFade {
+    to: String,
+    /// From the center out, rather than from top to bottom.
+    #[serde(default)]
+    outward: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+struct PanelLevels {
+    colors: [String; 3],
+    limits: [f32; 2],
 }
 
 #[derive(Serialize, Deserialize)]
@@ -80,6 +98,12 @@ struct PanelItem {
     /// Left out to follow the theme's foreground color.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     color: Option<String>,
+    /// With `color`: what it changes to along a ring or bar.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fade_to: Option<String>,
+    /// Instead of `color`: colors that follow the reading.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    levels: Option<PanelLevels>,
     /// A font's family name. Never the font itself.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     font: String,
@@ -153,20 +177,30 @@ struct Placed {
     y: f32,
     rotate: f32,
     darken: u8,
+    /// Plays instead of the picture, which is a still from it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    video: Option<String>,
 }
 
 impl Default for Placed {
     fn default() -> Self {
-        Self { file: String::new(), zoom: 1.0, x: 0.0, y: 0.0, rotate: 0.0, darken: 0 }
+        Self { file: String::new(), zoom: 1.0, x: 0.0, y: 0.0, rotate: 0.0, darken: 0, video: None }
     }
 }
 
 impl Panel {
+    fn take_video(&mut self) -> Option<String> {
+        self.picture.as_mut()?.video.take()
+    }
+
     fn from_theme(t: &ThemeEntry) -> Self {
         Self {
             name: t.name.clone(),
             background: write_color(t.back),
             foreground: write_color(t.front),
+            background_fade: t
+                .fade
+                .map(|f| PanelFade { to: write_color(f.to), outward: f.outward }),
             picture: t.image.as_ref().map(|i| Placed {
                 file: i.picture.file.clone(),
                 zoom: i.zoom,
@@ -174,6 +208,7 @@ impl Panel {
                 y: i.y,
                 rotate: i.rotate,
                 darken: i.darken,
+                video: i.clip.as_ref().map(|c| c.file.clone()),
             }),
             items: Some(t.items.iter().map(PanelItem::from_item).collect()),
             label: String::new(),
@@ -189,6 +224,7 @@ impl Panel {
         let image = match self.picture {
             Some(p) => Some(BackImage {
                 picture: load(&p.file)?,
+                clip: None, // added by the caller, which knows where it is
                 zoom: p.zoom.clamp(*picture::ZOOM_RANGE.start(), *picture::ZOOM_RANGE.end()),
                 x: p.x.clamp(-limit, limit),
                 y: p.y.clamp(-limit, limit),
@@ -219,6 +255,10 @@ impl Panel {
             name: self.name,
             front: read_color(&self.foreground)?,
             back: read_color(&self.background)?,
+            fade: match self.background_fade {
+                Some(f) => Some(Fade { to: read_color(&f.to)?, outward: f.outward }),
+                None => None,
+            },
             image,
             items,
             custom: true,
@@ -239,13 +279,22 @@ impl PanelItem {
             Kind::Ticks => PanelKind::Ticks,
             Kind::Image(picture) => PanelKind::Image { file: picture.file.clone() },
         };
+        let (color, fade_to, levels) = match item.paint {
+            Paint::Theme => (None, None, None),
+            Paint::Plain(color) => (Some(color), None, None),
+            Paint::Fade(from, to) => (Some(from), Some(to), None),
+            Paint::Levels(levels) => (None, None, Some(levels)),
+        };
         Self {
             kind,
             x: item.x,
             y: item.y,
             size: item.size,
             opacity: item.opacity,
-            color: item.color.map(write_color),
+            color: color.map(write_color),
+            fade_to: fade_to.map(write_color),
+            levels: levels
+                .map(|l| PanelLevels { colors: l.colors.map(write_color), limits: l.limits }),
             font: item.font.clone(),
             bold: item.bold,
             align: item.align,
@@ -265,6 +314,17 @@ impl PanelItem {
             PanelKind::Ticks => Kind::Ticks,
             PanelKind::Image { file } => Kind::Image(load(&file)?),
         };
+        let paint = match (self.levels, self.color, self.fade_to) {
+            (Some(PanelLevels { colors: [a, b, c], limits: [warm, hot] }), _, _) => {
+                let colors = [read_color(&a)?, read_color(&b)?, read_color(&c)?];
+                let warm = warm.clamp(0.0, layout::MAX_LIMIT);
+                let hot = hot.clamp(warm, layout::MAX_LIMIT);
+                Paint::Levels(Levels { colors, limits: [warm, hot] })
+            }
+            (None, Some(from), Some(to)) => Paint::Fade(read_color(&from)?, read_color(&to)?),
+            (None, Some(color), None) => Paint::Plain(read_color(&color)?),
+            (None, None, _) => Paint::Theme,
+        };
         let limit = layout::MAX_OFFSET;
         Ok(Item {
             kind,
@@ -272,7 +332,7 @@ impl PanelItem {
             y: self.y.clamp(-limit, limit),
             size: self.size.clamp(*layout::SIZE_RANGE.start(), *layout::SIZE_RANGE.end()),
             opacity: self.opacity.min(100),
-            color: self.color.as_deref().map(read_color).transpose()?,
+            paint,
             font: tidy(&self.font),
             bold: self.bold,
             align: self.align,
@@ -312,6 +372,14 @@ pub fn export(path: &Path, theme: &ThemeEntry) -> Result<(), String> {
         zip.start_file(name.as_str(), options).map_err(|e| failed(e.to_string()))?;
         zip.write_all(picture.bytes()).map_err(|e| failed(e.to_string()))?;
         names.insert(&picture.file, name);
+    }
+    if let Some(clip) = theme.clip() {
+        if clip.is_missing() {
+            return Err(failed("its video is missing. Choose it again first.".into()));
+        }
+        zip.start_file(VIDEO, options).map_err(|e| failed(e.to_string()))?;
+        zip.write_all(clip.bytes()).map_err(|e| failed(e.to_string()))?;
+        panel.picture.iter_mut().for_each(|p| p.video = Some(VIDEO.into()));
     }
     let items = panel.items.iter_mut().flatten().filter_map(|i| match &mut i.kind {
         PanelKind::Image { file } => Some(file),
@@ -365,10 +433,21 @@ fn import_bytes(data: Vec<u8>) -> Result<ThemeEntry, String> {
         return Err(String::from("it isn't a DisplayPush theme."));
     }
     check_version(raw["version"].as_u64().unwrap_or(0).try_into().unwrap_or(u32::MAX))?;
-    let file: PanelFile =
+    let mut file: PanelFile =
         serde_json::from_value(raw).map_err(|e| format!("its {PANEL_JSON} is damaged ({e})."))?;
+    let clip = match file.panel.take_video() {
+        Some(name) if name != VIDEO => {
+            return Err(format!("{name:?} isn't an allowed video name."));
+        }
+        Some(_) => {
+            let bytes = read_entry(&mut zip, VIDEO, clip::MAX_BYTES)?;
+            let clip = Clip::from_bytes(bytes).map_err(|e| format!("its video can't be used: {e}"))?;
+            Some(Arc::new(clip))
+        }
+        None => None,
+    };
     let mut loaded: HashMap<String, Arc<Picture>> = HashMap::new();
-    file.panel.into_theme(|name| {
+    let mut theme = file.panel.into_theme(|name| {
         if let Some(picture) = loaded.get(name) {
             return Ok(picture.clone());
         }
@@ -384,7 +463,11 @@ fn import_bytes(data: Vec<u8>) -> Result<ThemeEntry, String> {
         let picture = Arc::new(picture);
         loaded.insert(name.into(), picture.clone());
         Ok(picture)
-    })
+    })?;
+    if let Some(image) = &mut theme.image {
+        image.clip = clip;
+    }
+    Ok(theme)
 }
 
 /// `picture.jpg` (version 1) or `picture-1.jpg`, and the same with `.png`.
@@ -457,6 +540,9 @@ pub fn save_list(path: &Path, themes: &[ThemeEntry]) -> std::io::Result<()> {
     for picture in themes.iter().flat_map(ThemeEntry::pictures) {
         picture.save(&folder)?;
     }
+    for clip in themes.iter().filter_map(ThemeEntry::clip) {
+        clip.save(&folder)?;
+    }
     let list = ThemeList {
         format: LIST_FORMAT.into(),
         version: VERSION,
@@ -510,7 +596,14 @@ fn read_list(path: &Path) -> Result<(Vec<ThemeEntry>, u32), String> {
     let themes: Result<_, String> = list
         .themes
         .into_iter()
-        .map(|p| p.into_theme(|file| Ok(Arc::new(Picture::load(&folder, file)))))
+        .map(|mut p| {
+            let clip = p.take_video().map(|file| Arc::new(Clip::load(&folder, &file)));
+            let mut theme = p.into_theme(|file| Ok(Arc::new(Picture::load(&folder, file))))?;
+            if let Some(image) = &mut theme.image {
+                image.clip = clip;
+            }
+            Ok(theme)
+        })
         .collect();
     Ok((themes?, list.version))
 }
@@ -578,6 +671,15 @@ mod tests {
         // Every kind of item, and the same picture used twice plus another one.
         let mut full = theme.clone();
         let picture = full.image.as_ref().unwrap().picture.clone();
+        full.fade = Some(Fade { to: Color32::from_rgb(9, 8, 7), outward: true });
+        let mut paints = [
+            Paint::Theme,
+            Paint::Plain(Color32::from_rgb(1, 2, 3)),
+            Paint::Fade(Color32::from_rgb(1, 2, 3), Color32::from_rgb(4, 5, 6)),
+            Paint::Levels(Levels { limits: [45.5, 70.0], ..Default::default() }),
+        ]
+        .into_iter()
+        .cycle();
         let other = dir.join("other.png");
         image::RgbaImage::from_pixel(30, 60, image::Rgba([1, 2, 3, 99])).save(&other).unwrap();
         let other = Arc::new(Picture::import(&other).unwrap());
@@ -596,7 +698,7 @@ mod tests {
                 y: 0.123,
                 size: 0.456,
                 opacity: 42,
-                color: Some(Color32::from_rgb(1, 2, 3)),
+                paint: paints.next().unwrap(),
                 font: "Some Font".into(),
                 bold: true,
                 align: Align::Right,
@@ -616,6 +718,41 @@ mod tests {
         export(&path, &plain).unwrap();
         assert_eq!(json(&import(&path).unwrap()), json(&plain));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn video_themes_are_kept_shared_and_cleaned_up() {
+        let dir = temp("video");
+        let mut theme = photo_theme(&dir);
+        let clip = Arc::new(crate::clip::tests::test_clip(1.0));
+        theme.image.as_mut().unwrap().clip = Some(clip.clone());
+
+        let path = dir.join("shared.displaypush");
+        export(&path, &theme).unwrap();
+        let back = import(&path).unwrap();
+        assert!(back == theme);
+        assert_eq!(back.clip().unwrap().bytes(), clip.bytes());
+
+        let list = dir.join("themes.json");
+        save_list(&list, std::slice::from_ref(&theme)).unwrap();
+        let folder = picture::folder_for(&list);
+        let kept = folder.join(&clip.file);
+        assert_eq!(std::fs::read(&kept).unwrap(), clip.bytes());
+        let (read, _) = read_list(&list).unwrap();
+        assert!(read[0] == theme && !read[0].clip().unwrap().is_missing());
+
+        picture::remove_if_unused(&folder, &clip.file, &read).unwrap();
+        assert!(kept.exists(), "still in use");
+        // Without its video the theme keeps the still, but can't be shared.
+        std::fs::remove_file(&kept).unwrap();
+        let (read, _) = read_list(&list).unwrap();
+        assert!(read[0].clip().unwrap().is_missing() && read[0].image.is_some());
+        assert!(export(&path, &read[0]).unwrap_err().contains("video"));
+
+        clip.save(&folder).unwrap();
+        picture::remove_if_unused(&folder, &clip.file, &[]).unwrap();
+        assert!(!kept.exists());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

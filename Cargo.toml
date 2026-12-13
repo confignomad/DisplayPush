@@ -10,7 +10,8 @@ license = "MIT"
 chrono = { version = "0.4.46", default-features = false, features = ["clock"] }
 eframe = { version = "0.27", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
 egui = "0.27"
-image = { version = "0.24", default-features = false, features = ["png", "jpeg"] }
+image = { version = "0.24", default-features = false, features = ["png", "jpeg", "gif"] }
+rayon = "1.12.0"
 rfd = { version = "0.18.0", default-features = false }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
@@ -27,4 +28,10 @@ lto = "thin"
 winreg = { version = "0.56.0", features = ["chrono"] }
 raw-window-handle = "0.6.2"
 tray-icon = { version = "0.28.0", default-features = false }
-windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Console", "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+windows = { version = "0.62.2", features = ["Wdk_Graphics_Direct3D", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Gdi", "Win32_System_Performance", "Win32_Media_MediaFoundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Registry", "Win32_System_Services", "Win32_System_Threading", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Variant", "Win32_UI_Shell"] }
+windows-service = "0.8.1"  # MIT or Apache-2.0
+
+# Only used while building.
+[target."cfg(windows)".build-dependencies]
+winresource = "0.1"  # MIT

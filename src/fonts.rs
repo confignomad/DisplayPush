@@ -1,11 +1,11 @@
-// Fonts for theme items: the app's standard one, some that come with it, and
-// files the user adds.
+// Fonts for theme items: the app's standard one, those installed in Windows,
+// and files the user adds.
 //
-// Added files are copied to %APPDATA%\DisplayPush\fonts. A theme only holds a
+// Added files are copied to %APPDATA%\DisplayPush\fonts. Fonts installed in
+// Windows are read from where they are and never copied. A theme only holds a
 // font's name, so exporting a theme never hands out someone else's font.
 
-use std::borrow::Cow;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 
@@ -22,57 +22,10 @@ const MAX_FILE_BYTES: u64 = 30_000_000;
 struct Style {
     family: String,
     bold: bool,
-    data: Cow<'static, [u8]>,
+    data: Vec<u8>,
 }
 
-macro_rules! font {
-    ($file:literal) => {
-        include_bytes!(concat!("../assets/fonts/", $file)).as_slice()
-    };
-}
-
-macro_rules! license {
-    ($file:literal) => {
-        include_str!(concat!("../assets/fonts/", $file, "-OFL.txt"))
-    };
-}
-
-/// Fonts that come with the app, all under the SIL Open Font License 1.1.
-/// Where each came from: assets/fonts/README.md
-const BUILT_IN: [(&str, bool, &[u8]); 12] = [
-    ("Barlow", false, font!("Barlow-Regular.ttf")),
-    ("Barlow", true, font!("Barlow-Bold.ttf")),
-    ("Bebas Neue", false, font!("BebasNeue-Regular.ttf")),
-    ("Chakra Petch", false, font!("ChakraPetch-Regular.ttf")),
-    ("Chakra Petch", true, font!("ChakraPetch-Bold.ttf")),
-    ("DSEG7 Classic", false, font!("DSEG7Classic-Regular.ttf")),
-    ("DSEG7 Classic", true, font!("DSEG7Classic-Bold.ttf")),
-    ("IBM Plex Mono", false, font!("IBMPlexMono-Regular.ttf")),
-    ("IBM Plex Mono", true, font!("IBMPlexMono-Bold.ttf")),
-    ("Rajdhani", false, font!("Rajdhani-Regular.ttf")),
-    ("Rajdhani", true, font!("Rajdhani-Bold.ttf")),
-    ("Share Tech Mono", false, font!("ShareTechMono-Regular.ttf")),
-];
-
-/// The license has to come with every copy of the fonts, so About shows these.
-pub const LICENSES: [(&str, &str); 7] = [
-    ("Barlow", license!("Barlow")),
-    ("Bebas Neue", license!("BebasNeue")),
-    ("Chakra Petch", license!("ChakraPetch")),
-    ("DSEG7 Classic", license!("DSEG7Classic")),
-    ("IBM Plex Mono", license!("IBMPlexMono")),
-    ("Rajdhani", license!("Rajdhani")),
-    ("Share Tech Mono", license!("ShareTechMono")),
-];
-
-static LIBRARY: LazyLock<Mutex<Vec<Style>>> = LazyLock::new(|| {
-    let style = |(family, bold, data): (&str, bool, &'static [u8])| Style {
-        family: family.into(),
-        bold,
-        data: Cow::Borrowed(data),
-    };
-    Mutex::new(BUILT_IN.map(style).into())
-});
+static LIBRARY: Mutex<Vec<Style>> = Mutex::new(Vec::new());
 /// Goes up when the library changes, so each egui context knows to reload.
 static CHANGES: AtomicU64 = AtomicU64::new(1);
 
@@ -99,6 +52,82 @@ pub fn is_missing(family: &str) -> bool {
     !family.is_empty() && !library().iter().any(|s| s.family == family)
 }
 
+/// A font that's installed in Windows.
+pub struct Installed {
+    pub family: String,
+    /// Its regular and bold files, or just one of them.
+    pub files: Vec<PathBuf>,
+}
+
+/// The fonts installed in Windows, in order. Read once.
+pub fn installed() -> &'static [Installed] {
+    static LIST: LazyLock<Vec<Installed>> = LazyLock::new(|| {
+        let mut list: Vec<Installed> = Vec::new();
+        for (family, file) in installed_files() {
+            match list.iter_mut().find(|i| i.family == family) {
+                Some(found) => found.files.push(file),
+                None => list.push(Installed { family, files: vec![file] }),
+            }
+        }
+        list.sort_by_key(|i| i.family.to_lowercase());
+        list
+    });
+    &LIST
+}
+
+#[cfg(windows)]
+fn installed_files() -> Vec<(String, PathBuf)> {
+    use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
+    let windows = std::env::var_os("WINDIR").unwrap_or_else(|| r"C:\Windows".into());
+    let folder = PathBuf::from(windows).join("Fonts");
+    let mut out = Vec::new();
+    for root in [HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER] {
+        let path = r"Software\Microsoft\Windows NT\CurrentVersion\Fonts";
+        let Ok(key) = winreg::RegKey::predef(root).open_subkey(path) else { continue };
+        for (name, _) in key.enum_values().flatten() {
+            let Ok(file) = key.get_value::<String, _>(&name) else { continue };
+            // Fonts installed for one user have a full path, which join keeps.
+            let file = folder.join(file);
+            let kind = file.extension().unwrap_or_default().to_string_lossy().to_lowercase();
+            // Some installers leave entries behind with a wrong file name.
+            if matches!(kind.as_str(), "ttf" | "otf") && file.is_file() {
+                out.push((family_of(&name), file));
+            }
+        }
+    }
+    out
+}
+
+#[cfg(not(windows))]
+fn installed_files() -> Vec<(String, PathBuf)> {
+    Vec::new()
+}
+
+/// "Arial Bold Italic (TrueType)" is the bold one of "Arial Italic".
+fn family_of(registered: &str) -> String {
+    let name = registered.rsplit_once(" (").map_or(registered, |(name, _)| name);
+    match name.strip_suffix(" Bold Italic") {
+        Some(family) => format!("{family} Italic"),
+        None => name.strip_suffix(" Bold").unwrap_or(name).into(),
+    }
+}
+
+/// Loads any of `families` that are installed in Windows but not here yet.
+/// They aren't copied, so this is needed on every start and import.
+pub fn use_installed<'a>(families: impl Iterator<Item = &'a str>) {
+    for family in families {
+        if !is_missing(family) {
+            continue;
+        }
+        for file in installed().iter().filter(|i| i.family == family).flat_map(|i| &i.files) {
+            match read(file) {
+                Ok(style) => keep(style),
+                Err(e) => eprintln!("Skipped a font: {e}"),
+            }
+        }
+    }
+}
+
 /// Loads everything added before. Damaged files are skipped.
 pub fn load_added(folder: &Path) {
     let Ok(files) = std::fs::read_dir(folder) else { return };
@@ -110,17 +139,26 @@ pub fn load_added(folder: &Path) {
     }
 }
 
-/// Copies a font file into `folder` and returns its family name.
+/// Adds a font file and returns its family name. It's copied into `folder`,
+/// unless it's installed in Windows.
 pub fn add(folder: &Path, path: &Path) -> Result<String, String> {
     let style = read(path)?;
+    let family = style.family.clone();
+    if is_installed(path) {
+        keep(style);
+        return Ok(family);
+    }
     let safe: String =
         style.family.chars().map(|c| if c.is_alphanumeric() { c } else { ' ' }).collect();
     let weight = if style.bold { "Bold" } else { "Regular" };
     let file = folder.join(format!("{} {weight}.ttf", safe.trim()));
     settings::write_file(&file, &style.data).map_err(|e| format!("Couldn't keep the font: {e}"))?;
-    let family = style.family.clone();
     keep(style);
     Ok(family)
+}
+
+fn is_installed(path: &Path) -> bool {
+    installed().iter().flat_map(|i| &i.files).any(|f| f.as_os_str().eq_ignore_ascii_case(path))
 }
 
 fn keep(style: Style) {
@@ -144,7 +182,7 @@ fn read(path: &Path) -> Result<Style, String> {
     } else {
         family
     };
-    Ok(Style { family, bold, data: Cow::Owned(data) })
+    Ok(Style { family, bold, data })
 }
 
 /// The family name inside a TTF or OTF file, and whether it's the bold one.
@@ -184,7 +222,7 @@ pub fn sync(ctx: &egui::Context) {
     let standard = all.families[&FontFamily::Proportional].clone();
     for style in library().iter() {
         let key = key(&style.family, style.bold);
-        all.font_data.insert(key.clone(), FontData { font: style.data.clone(), ..FontData::from_static(&[]) });
+        all.font_data.insert(key.clone(), FontData { font: style.data.clone().into(), ..FontData::from_static(&[]) });
         // Characters the font doesn't have come from the standard one.
         let order = std::iter::once(key.clone()).chain(standard.iter().cloned()).collect();
         all.families.insert(FontFamily::Name(Arc::from(key)), order);
@@ -242,17 +280,36 @@ pub mod tests {
     }
 
     #[test]
-    fn built_in_fonts_match_their_names_and_licenses() {
-        for (family, bold, data) in BUILT_IN {
-            assert_eq!(describe(data), Some((family.to_string(), bold)));
-            let (_, license) = LICENSES.iter().find(|(f, _)| *f == family).unwrap();
-            assert!(license.contains("SIL OPEN FONT LICENSE Version 1.1"), "{family}");
-            let face = Face::parse(data, 0).unwrap();
-            for c in "0123456789:-".chars() {
-                assert!(face.glyph_index(c).is_some(), "{family} has no {c}");
+    fn installed_fonts_are_grouped_by_family() {
+        assert_eq!(family_of("Arial (TrueType)"), "Arial");
+        assert_eq!(family_of("Arial Bold (TrueType)"), "Arial");
+        assert_eq!(family_of("Arial Bold Italic (TrueType)"), "Arial Italic");
+        assert_eq!(family_of("Segoe UI Semibold (TrueType)"), "Segoe UI Semibold");
+        #[cfg(windows)]
+        {
+            let arial = installed().iter().find(|i| i.family == "Arial").unwrap();
+            assert_eq!(arial.files.len(), 2);
+            assert!(installed().iter().flat_map(|i| &i.files).all(|f| f.is_file()));
+            for file in &arial.files {
+                assert_eq!(read(file).unwrap().family, "Arial");
             }
         }
-        assert!(has_both("Barlow") && !has_both("Bebas Neue"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_fonts_are_used_without_a_copy() {
+        let dir = std::env::temp_dir().join("displaypush-installed-font-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        // Picked in the editor.
+        let file = &installed().iter().find(|i| i.family == "Arial").unwrap().files[0];
+        assert_eq!(add(&dir, file).unwrap(), "Arial");
+        assert!(!is_missing("Arial"));
+        // Needed by a saved or imported theme.
+        assert!(is_missing("Verdana"));
+        use_installed(["Verdana", "Nope", ""].into_iter());
+        assert!(!is_missing("Verdana") && has_both("Verdana") && is_missing("Nope"));
+        assert!(!dir.exists(), "nothing is copied");
     }
 
     #[test]

@@ -3,22 +3,29 @@
 
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
 use egui::{Color32, CursorIcon, Frame, Key, Modifiers, Pos2, Rect, RichText, Rounding, Sense};
 use egui::{Stroke, Ui, Vec2};
 
-use crate::layout::{self, Align, Classic, Item, Kind, Source, TimeStyle};
-use crate::picture::{self, BackImage, Picture};
+use crate::clip::{self, Choice, Clip};
+use crate::layout::{self, Align, Classic, Item, Kind, Levels, Paint, Source, TimeStyle};
+use crate::palettes::PALETTES;
+use crate::picture::{self, BackImage, Fade, Picture};
 use crate::sensors::Readings;
-use crate::{color_edit, draw_round_preview, fonts, settings, unit_picker, AppConfig, ThemeEntry};
+use crate::{color_edit, draw_round_preview, fonts, settings, temperature_hint, unit_picker, AppConfig};
+use crate::ThemeEntry;
 use crate::{ACCENT, ERROR, NEW_THEME_BACK, NEW_THEME_FRONT, PANEL_BG, TEXT, TEXT_DIM};
 
 const CANVAS: f32 = 440.0;
+/// What a new fade changes to, until the user picks something.
+const FADE_TO: Color32 = Color32::from_rgb(160, 70, 255);
 /// Items this close to the middle jump onto it.
 const SNAP: f32 = 0.015;
 const HANDLE: f32 = 12.0;
 const MAX_UNDO: usize = 200;
+pub const CHOOSE_FIRST: &str = "Choose the part of the video first, in the Background tab";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
@@ -41,6 +48,10 @@ pub struct EditDraft {
     /// Position among the user's own themes, or None for a new one.
     pub editing_index: Option<usize>,
     pub theme: ThemeEntry,
+    /// The theme before any changes.
+    original: ThemeEntry,
+    /// The built-in theme this is a copy of.
+    pub copied_from: Option<String>,
     selected: Option<usize>,
     tab: Tab,
     snap: bool,
@@ -53,6 +64,12 @@ pub struct EditDraft {
     /// becomes an item rather than the background.
     picking: Option<(Receiver<Result<Picture, String>>, bool)>,
     picture_error: Option<String>,
+    /// A video being chosen and opened in the background.
+    opening: Option<Receiver<Result<Choice, String>>>,
+    /// The part of a video the user is choosing.
+    choice: Option<Choice>,
+    /// The chosen part being cut out, and how far along that is in percent.
+    cutting: Option<(Receiver<Result<(Picture, Clip), String>>, Arc<AtomicU32>)>,
     /// Font files being chosen and read, and the item that gets the font.
     adding_font: Option<(Receiver<Result<String, String>>, usize)>,
 }
@@ -65,6 +82,7 @@ impl EditDraft {
                 name: String::from("My Theme"),
                 back: NEW_THEME_BACK,
                 front: NEW_THEME_FRONT,
+                fade: None,
                 image: None,
                 items: Classic::default().items(),
                 custom: true,
@@ -79,13 +97,31 @@ impl EditDraft {
     /// A new theme that starts out looking like `t`.
     pub fn copy_of(t: &ThemeEntry) -> Self {
         let name = format!("{} copy", t.name);
-        Self::new(None, ThemeEntry { name, custom: true, ..t.clone() })
+        let copy = Self::new(None, ThemeEntry { name, custom: true, ..t.clone() });
+        Self { copied_from: Some(t.name.clone()), ..copy }
+    }
+
+    /// Whether there's anything to lose.
+    pub fn is_changed(&self) -> bool {
+        self.theme != self.original || !self.is_ready()
+    }
+
+    #[cfg(test)]
+    pub fn picture_error(&self) -> Option<&str> {
+        self.picture_error.as_deref()
+    }
+
+    /// False while a video is half chosen.
+    pub fn is_ready(&self) -> bool {
+        self.choice.is_none() && self.cutting.is_none()
     }
 
     fn new(editing_index: Option<usize>, theme: ThemeEntry) -> Self {
         Self {
             editing_index,
             settled: theme.clone(),
+            original: theme.clone(),
+            copied_from: None,
             theme,
             selected: None,
             tab: Tab::Items,
@@ -95,8 +131,78 @@ impl EditDraft {
             redo: Vec::new(),
             picking: None,
             picture_error: None,
+            opening: None,
+            choice: None,
+            cutting: None,
             adding_font: None,
         }
+    }
+
+    /// A video dropped on the window becomes the background.
+    pub fn drop_video(&mut self, path: PathBuf) {
+        if self.opening.is_none() && self.cutting.is_none() {
+            self.tab = Tab::Background;
+            self.choose_video(Some(path));
+        }
+    }
+
+    /// Opens `path`, or asks for a file first.
+    fn choose_video(&mut self, path: Option<PathBuf>) {
+        let (tx, rx) = channel();
+        self.opening = Some(rx);
+        self.picture_error = None;
+        std::thread::spawn(move || {
+            let chosen = path.or_else(|| {
+                rfd::FileDialog::new()
+                    .set_title("Choose a video or GIF")
+                    .add_filter("Videos (MP4, MOV, GIF)", &clip::EXTENSIONS)
+                    .pick_file()
+            });
+            // No answer means the user canceled.
+            if let Some(path) = chosen {
+                let _ = tx.send(clip::length_of(&path).map(|total| Choice::new(path, total)));
+            }
+        });
+    }
+
+    fn cut_video(&mut self) {
+        let Some(choice) = &self.choice else { return };
+        let (tx, rx) = channel();
+        let percent = Arc::new(AtomicU32::new(0));
+        self.cutting = Some((rx, percent.clone()));
+        let part = choice.part();
+        std::thread::spawn(move || {
+            let mut note = |done: f64| percent.store((done * 100.0) as u32, Ordering::Relaxed);
+            let _ = tx.send(part.make(&mut note));
+        });
+    }
+
+    fn check_video(&mut self) {
+        if let Some(rx) = &self.opening {
+            let answer = rx.try_recv();
+            if !matches!(answer, Err(TryRecvError::Empty)) {
+                self.opening = None;
+            }
+            match answer {
+                Ok(Ok(choice)) => self.choice = Some(choice),
+                Ok(Err(e)) => self.picture_error = Some(e),
+                Err(_) => {}
+            }
+        }
+        let Some((rx, _)) = &self.cutting else { return };
+        match rx.try_recv() {
+            Ok(Ok((still, clip))) => {
+                let image = BackImage::new(Arc::new(still));
+                self.theme.image = Some(BackImage { clip: Some(Arc::new(clip)), ..image });
+                self.choice = None;
+            }
+            Ok(Err(e)) => self.picture_error = Some(format!("Can't use that video: {e}")),
+            Err(TryRecvError::Disconnected) => {
+                self.picture_error = Some(String::from("Can't use that video."));
+            }
+            Err(TryRecvError::Empty) => return,
+        }
+        self.cutting = None;
     }
 
     /// A picture dropped on the window goes where the open tab says.
@@ -125,16 +231,18 @@ impl EditDraft {
         });
     }
 
-    /// Asks for font files, several at once for regular and bold.
-    fn choose_fonts(&mut self, item: usize) {
+    /// Adds `files`, or asks for some, several at once for regular and bold.
+    fn add_fonts(&mut self, item: usize, files: Option<Vec<PathBuf>>) {
         let (tx, rx) = channel();
         self.adding_font = Some((rx, item));
         self.picture_error = None;
         std::thread::spawn(move || {
-            let files = rfd::FileDialog::new()
-                .set_title("Add fonts (pick regular and bold together)")
-                .add_filter("Fonts (TTF, OTF)", &["ttf", "otf"])
-                .pick_files();
+            let files = files.or_else(|| {
+                rfd::FileDialog::new()
+                    .set_title("Add fonts (pick regular and bold together)")
+                    .add_filter("Fonts (TTF, OTF)", &["ttf", "otf"])
+                    .pick_files()
+            });
             let folder = settings::data_folder().join(fonts::FOLDER);
             let added: Result<Vec<String>, String> =
                 files.unwrap_or_default().iter().map(|f| fonts::add(&folder, f)).collect();
@@ -232,8 +340,8 @@ impl EditDraft {
     }
 
     fn keys(&mut self, ui: &Ui) {
-        // Leave the keyboard to text boxes while one is in use.
-        if ui.ctx().wants_keyboard_input() {
+        // Leave the keyboard to text boxes while one is in use, and to questions.
+        if ui.ctx().wants_keyboard_input() || !ui.is_enabled() {
             return;
         }
         let press = |m: Modifiers, k: Key| ui.input_mut(|i| i.consume_key(m, k));
@@ -266,11 +374,19 @@ impl EditDraft {
 
     /// Selecting, moving and resizing with the mouse.
     fn canvas(&mut self, ui: &mut Ui, cfg: &AppConfig, data: &Readings) {
-        let shown = draw_round_preview(ui, CANVAS, &self.theme, cfg, data);
+        // While choosing, show that part of the video in place.
+        let trying = self.choice.as_ref().map(|choice| {
+            let image = BackImage::new(Arc::new(Picture::none()));
+            let image = BackImage { clip: Some(Arc::new(choice.part())), ..image };
+            ThemeEntry { image: Some(image), ..self.theme.clone() }
+        });
+        let theme = trying.as_ref().unwrap_or(&self.theme);
+        clip::animate(ui.ctx(), theme);
+        let shown = draw_round_preview(ui, CANVAS, theme, cfg, data);
         let screen = shown.rect;
         let mouse = ui.interact(screen, ui.id().with("canvas"), Sense::click_and_drag());
         if self.tab == Tab::Background {
-            if let Some(image) = &mut self.theme.image {
+            if let Some(image) = self.theme.image.as_mut().filter(|_| trying.is_none()) {
                 let moved = mouse.drag_delta() / screen.width();
                 let limit = picture::MAX_OFFSET;
                 image.x = (image.x + moved.x).clamp(-limit, limit);
@@ -403,12 +519,30 @@ impl EditDraft {
                 self.theme.items.clear();
                 self.selected = None;
             }
+            ui.menu_button("Palettes", |ui| {
+                for palette in &PALETTES {
+                    let button = egui::Button::new(palette.name).min_size(Vec2::new(170.0, 0.0));
+                    let button = ui.add(button);
+                    let mut spot = button.rect.right_center() - Vec2::new(16.0, 0.0);
+                    for color in palette.colors().into_iter().rev() {
+                        let line = Stroke::new(1.0_f32, TEXT_DIM);
+                        ui.painter().circle(spot, 6.0, color, line);
+                        spot.x -= 16.0;
+                    }
+                    if button.clicked() {
+                        palette.apply(&mut self.theme);
+                        ui.close_menu();
+                    }
+                }
+            })
+            .response
+            .on_hover_text("Recolors the whole theme. Undo brings the old colors back.");
             if self.picking.is_some() {
                 ui.label(small("Choosing a picture…"));
             }
         });
         Frame::none().fill(crate::SIDEBAR_BG).inner_margin(6.0).show(ui, |ui| {
-            egui::ScrollArea::vertical().id_source("layers").max_height(120.0).show(ui, |ui| {
+            egui::ScrollArea::vertical().id_source("layers").max_height(96.0).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.spacing_mut().item_spacing.y = 2.0;
                 ui.spacing_mut().button_padding = Vec2::new(8.0, 4.0);
@@ -430,8 +564,9 @@ impl EditDraft {
         };
         let theme_color = self.theme.front;
         let item = &mut self.theme.items[i];
-        if item_controls(ui, i, item, theme_color, cfg, data) && self.adding_font.is_none() {
-            self.choose_fonts(i);
+        let add = item_controls(ui, i, item, theme_color, cfg, data);
+        if let Some(files) = add.filter(|_| self.adding_font.is_none()) {
+            self.add_fonts(i, files);
         }
         let last = self.theme.items.len() - 1;
         ui.horizontal(|ui| {
@@ -457,22 +592,47 @@ impl EditDraft {
             color_edit(ui, &mut self.theme.back);
         });
         ui.horizontal(|ui| {
-            let label = match (&self.picking, &self.theme.image) {
-                (Some(_), _) => "Choosing…",
-                (None, Some(_)) => "Change picture…",
-                (None, None) => "Choose picture…",
-            };
-            if ui.add_enabled(self.picking.is_none(), egui::Button::new(label)).clicked() {
+            let mut fades = self.theme.fade.is_some();
+            if ui.checkbox(&mut fades, "Fade to").changed() {
+                self.theme.fade = fades.then_some(Fade { to: FADE_TO, outward: false });
+            }
+            if let Some(fade) = &mut self.theme.fade {
+                color_edit(ui, &mut fade.to);
+                ui.selectable_value(&mut fade.outward, false, "Top to bottom");
+                ui.selectable_value(&mut fade.outward, true, "Center out");
+            }
+        });
+        if self.choice.is_some() {
+            self.video_part(ui);
+            return;
+        }
+        ui.horizontal(|ui| {
+            let free = self.picking.is_none() && self.opening.is_none();
+            let label = if self.picking.is_some() { "Choosing…" } else { "Choose picture…" };
+            if ui.add_enabled(free, egui::Button::new(label)).clicked() {
                 self.choose_picture(None, false);
+            }
+            let label = if self.opening.is_some() { "Choosing…" } else { "Choose video or GIF…" };
+            if ui.add_enabled(free, egui::Button::new(label)).clicked() {
+                self.choose_video(None);
             }
             if self.theme.image.is_some() && ui.button("Remove").clicked() {
                 self.theme.image = None;
             }
         });
         let Some(image) = &mut self.theme.image else {
-            ui.label(small("PNG or JPG, shown behind everything. You can also drop one here."));
+            ui.label(small("Shown behind everything. You can also drop a file here."));
             return;
         };
+        let is_video = image.clip.is_some();
+        if let Some(clip) = &image.clip {
+            if clip.is_missing() {
+                let text = "This theme's video file is missing or damaged, so only a still picture is shown. Choose it again or remove it.";
+                ui.add(egui::Label::new(RichText::new(text).color(ERROR).size(12.0)).wrap(true));
+            } else {
+                ui.label(small(&format!("Video, {:.1} seconds, plays in a loop.", clip.seconds)));
+            }
+        }
         if image.picture.is_missing() {
             let text =
                 "This theme's picture file is missing or damaged. Choose it again or remove it.";
@@ -505,12 +665,63 @@ impl EditDraft {
                     .on_hover_text("Back to filling the screen, centered")
                     .clicked()
                 {
-                    *image = BackImage::new(image.picture.clone());
+                    *image = BackImage {
+                        clip: image.clip.take(),
+                        ..BackImage::new(image.picture.clone())
+                    };
                 }
             });
             ui.end_row();
         });
-        ui.label(small("Drag the picture in the preview to move it."));
+        let what = if is_video { "video" } else { "picture" };
+        ui.label(small(&format!("Drag the {what} in the preview to move it.")));
+    }
+
+    /// Choosing which part of a video to use.
+    fn video_part(&mut self, ui: &mut Ui) {
+        let Some(choice) = &mut self.choice else { return };
+        let percent = self.cutting.as_ref().map(|(_, p)| p.load(Ordering::Relaxed));
+        ui.label(RichText::new("Which part should loop?").size(14.0).color(TEXT));
+        let about = format!("{}, {:.1} seconds long", choice.name(), choice.total);
+        ui.add(egui::Label::new(small(&about)).truncate(true));
+        ui.add_enabled_ui(percent.is_none(), |ui| {
+            egui::Grid::new("video_grid").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
+                let seconds = |value, range| {
+                    egui::Slider::new(value, range).fixed_decimals(1).suffix(" s")
+                };
+                let latest = (choice.total - clip::SHORTEST).max(0.0);
+                let longest = choice.longest();
+                ui.label(small("Start"));
+                ui.add(seconds(&mut choice.start, 0.0..=latest));
+                ui.end_row();
+                ui.label(small("Length"));
+                ui.add(seconds(&mut choice.seconds, clip::SHORTEST.min(longest)..=longest));
+                ui.end_row();
+            });
+            choice.tidy();
+        });
+        ui.label(small("Large files are fine: DisplayPush shrinks this part to fit the screen."));
+        ui.label(small("Use up to 15 seconds. Shorter parts look sharper."));
+        let (mut cut, mut cancel) = (false, false);
+        ui.horizontal(|ui| {
+            match percent {
+                Some(percent) => {
+                    ui.label(format!("Cutting it out… {percent}%"));
+                }
+                None => {
+                    let label = RichText::new("Use this part").color(ACCENT);
+                    cut = ui.button(label).clicked();
+                }
+            }
+            cancel = ui.button("Cancel video").clicked();
+        });
+        if cut {
+            self.cut_video();
+        }
+        if cancel {
+            self.choice = None;
+            self.cutting = None;
+        }
     }
 
     /// Draws the editor. Returns what the user chose to do, if anything.
@@ -521,6 +732,7 @@ impl EditDraft {
         data: &Readings,
     ) -> Option<Action> {
         self.check_picture();
+        self.check_video();
         self.check_fonts();
         self.keys(ui);
         let mut action = None;
@@ -551,7 +763,8 @@ impl EditDraft {
                 ui.horizontal(|ui| {
                     ui.label(small("Name"));
                     ui.add(egui::TextEdit::singleline(&mut self.theme.name).desired_width(170.0));
-                    ui.label(small("Theme color"));
+                    ui.label(small("Theme color"))
+                        .on_hover_text("For every item that doesn't have its own color");
                     color_edit(ui, &mut self.theme.front);
                 });
                 ui.horizontal(|ui| {
@@ -562,7 +775,9 @@ impl EditDraft {
                         if ui.button("Cancel").clicked() {
                             action = Some(Action::Cancel);
                         }
-                        if ui.button(RichText::new("Save").color(ACCENT)).clicked() {
+                        let save = egui::Button::new(RichText::new("Save").color(ACCENT));
+                        let save = ui.add_enabled(self.is_ready(), save);
+                        if save.on_disabled_hover_text(CHOOSE_FIRST).clicked() {
                             action = Some(Action::Save);
                         }
                     });
@@ -608,7 +823,10 @@ fn handle(area: Rect, item: &Item, screen: Rect) -> Rect {
     Rect::from_center_size(inside.clamp(corner), Vec2::splat(HANDLE))
 }
 
-/// Returns true if the user wants to add a font file.
+/// Font files to add. None asks the user for them.
+type AddFonts = Option<Vec<PathBuf>>;
+
+/// Returns what to add if the user picked a font that isn't here yet.
 fn item_controls(
     ui: &mut Ui,
     index: usize,
@@ -616,8 +834,8 @@ fn item_controls(
     theme_color: Color32,
     cfg: &mut AppConfig,
     data: &Readings,
-) -> bool {
-    let mut add_font = false;
+) -> Option<AddFonts> {
+    let mut add_font = None;
     ui.label(RichText::new(item.name()).color(TEXT).size(13.0).strong());
     egui::Grid::new(("item_grid", index)).num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
         match &mut item.kind {
@@ -628,13 +846,28 @@ fn item_controls(
             }
             Kind::Value { source, before } => {
                 source_picker(ui, source);
-                if *source == Source::CpuTemperature {
+                if source.is_temperature() {
                     ui.label(small("Unit"));
                     ui.horizontal(|ui| {
                         unit_picker(ui, &mut cfg.fahrenheit);
                         ui.label(small("for all themes"));
                     });
                     ui.end_row();
+                }
+                if source.value(data).is_none() {
+                    match source {
+                        Source::CpuTemperature => {
+                            ui.label("");
+                            temperature_hint(ui);
+                            ui.end_row();
+                        }
+                        Source::Gpu | Source::GpuMemory | Source::GpuTemperature => {
+                            ui.label("");
+                            ui.label(small("This graphics card doesn't share it."));
+                            ui.end_row();
+                        }
+                        Source::Cpu | Source::Ram => {}
+                    }
                 }
                 ui.label(small("Words in front"));
                 ui.add(egui::TextEdit::singleline(before).char_limit(60));
@@ -676,20 +909,7 @@ fn item_controls(
             ui.end_row();
         }
         if !matches!(item.kind, Kind::Image(_)) {
-            ui.label(small("Color"));
-            ui.horizontal(|ui| {
-                let mut own = item.color.unwrap_or(theme_color);
-                let before = own;
-                color_edit(ui, &mut own);
-                if own != before {
-                    item.color = Some(own);
-                }
-                let follows = item.color.is_none();
-                if ui.selectable_label(follows, "Theme color").clicked() {
-                    item.color = if follows { Some(theme_color) } else { None };
-                }
-            });
-            ui.end_row();
+            paint_controls(ui, item, theme_color, cfg.fahrenheit);
         }
         ui.label(small("Position"));
         ui.horizontal(|ui| {
@@ -725,14 +945,108 @@ fn item_controls(
     add_font
 }
 
-/// Returns true if the user wants to add a font file.
-fn font_picker(ui: &mut Ui, item: &mut Item) -> bool {
+fn paint_controls(ui: &mut Ui, item: &mut Item, theme_color: Color32, fahrenheit: bool) {
+    let source = item.source();
+    let first = match item.paint {
+        Paint::Theme => theme_color,
+        Paint::Plain(color) | Paint::Fade(color, _) => color,
+        Paint::Levels(levels) => levels.colors[0],
+    };
+    let mut choices = vec![(Paint::Theme, "Theme color"), (Paint::Plain(first), "Own color")];
+    if matches!(item.kind, Kind::Ring(_) | Kind::Bar(_)) {
+        choices.push((Paint::Fade(first, FADE_TO), "Fade"));
+    }
+    if source.is_some() {
+        choices.push((Paint::Levels(Levels::default()), "Follow the value"));
+    }
+    let kind = std::mem::discriminant::<Paint>;
+    let shown = choices.iter().find(|(p, _)| kind(p) == kind(&item.paint));
+    ui.label(small("Color"));
+    ui.horizontal(|ui| {
+        egui::ComboBox::from_id_source("paint")
+            .selected_text(shown.map_or("Own color", |(_, name)| name))
+            .width(130.0)
+            .show_ui(ui, |ui| {
+                for (paint, name) in &choices {
+                    let on = kind(paint) == kind(&item.paint);
+                    if ui.selectable_label(on, *name).clicked() && !on {
+                        item.paint = *paint;
+                    }
+                }
+            });
+        // Always there, so it's clear each item can have its own color.
+        if let Paint::Theme | Paint::Plain(_) = item.paint {
+            let mut color = first;
+            color_edit(ui, &mut color);
+            if color != first {
+                item.paint = Paint::Plain(color);
+            }
+        }
+    });
+    ui.end_row();
+    match &mut item.paint {
+        Paint::Theme | Paint::Plain(_) => {}
+        Paint::Fade(from, to) => {
+            ui.label(small("From, to"));
+            ui.horizontal(|ui| {
+                color_edit(ui, from);
+                color_edit(ui, to);
+            });
+            ui.end_row();
+        }
+        Paint::Levels(levels) => {
+            ui.label(small("Changes at"));
+            ui.horizontal(|ui| {
+                let [a, b, c] = &mut levels.colors;
+                let [warm, hot] = &mut levels.limits;
+                let temperature = source.is_some_and(Source::is_temperature);
+                ui.color_edit_button_srgba(a);
+                limit_edit(ui, warm, 0.0, *hot, temperature, fahrenheit);
+                ui.color_edit_button_srgba(b);
+                limit_edit(ui, hot, *warm, layout::MAX_LIMIT, temperature, fahrenheit);
+                ui.color_edit_button_srgba(c);
+            });
+            ui.end_row();
+        }
+    }
+}
+
+/// Edits a limit that's kept in percent or °C, shown in the unit the user chose.
+fn limit_edit(
+    ui: &mut Ui,
+    limit: &mut f32,
+    low: f32,
+    high: f32,
+    temperature: bool,
+    fahrenheit: bool,
+) {
+    let f = temperature && fahrenheit;
+    let show = |v: f32| if f { v * 1.8 + 32.0 } else { v };
+    let unit = match (temperature, f) {
+        (false, _) => "%",
+        (true, false) => "°C",
+        (true, true) => "°F",
+    };
+    let mut shown = show(*limit);
+    let edit = egui::DragValue::new(&mut shown)
+        .max_decimals(0)
+        .suffix(unit)
+        .clamp_range(show(low)..=show(high));
+    if ui.add(edit).changed() {
+        *limit = if f { (shown - 32.0) / 1.8 } else { shown };
+    }
+}
+
+/// Returns what to add if the user picked a font that isn't here yet.
+fn font_picker(ui: &mut Ui, item: &mut Item) -> Option<AddFonts> {
     const STANDARD: &str = "Standard";
-    let mut add = false;
+    let mut add = None;
     let shown = if item.font.is_empty() { STANDARD } else { &item.font };
-    egui::ComboBox::from_id_source("font").selected_text(shown).width(150.0).show_ui(ui, |ui| {
+    let list = egui::ComboBox::from_id_source("font").selected_text(shown).width(150.0).height(320.0);
+    list.show_ui(ui, |ui| {
         ui.selectable_value(&mut item.font, String::new(), STANDARD);
-        for family in fonts::families() {
+        let here = fonts::families();
+        for family in here.iter().cloned() {
             // Each name in its own font, except where that couldn't be read.
             let shown = if family.starts_with("DSEG") { "" } else { &family };
             let font = fonts::font_id(ui.ctx(), shown, false, 14.0);
@@ -740,7 +1054,16 @@ fn font_picker(ui: &mut Ui, item: &mut Item) -> bool {
             ui.selectable_value(&mut item.font, family, name);
         }
         ui.separator();
-        add = ui.selectable_label(false, "Add font files…").clicked();
+        if ui.selectable_label(false, "Add font files…").clicked() {
+            add = Some(None);
+        }
+        ui.separator();
+        ui.label(small("Installed in Windows"));
+        for font in fonts::installed().iter().filter(|f| !here.contains(&f.family)) {
+            if ui.selectable_label(false, &font.family).clicked() {
+                add = Some(Some(font.files.clone()));
+            }
+        }
     });
     if fonts::is_missing(&item.font) {
         ui.label(RichText::new("Not on this PC").color(ERROR).size(12.0));
@@ -859,20 +1182,26 @@ mod tests {
             self.frame(vec![]);
         }
 
-        fn key(&mut self, key: Key, modifiers: Modifiers) {
+        fn key(&mut self, key: Key, mut modifiers: Modifiers) {
+            modifiers.command = modifiers.ctrl; // as Windows reports it
             let event = Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers };
             self.frame(vec![event]);
             self.frame(vec![]);
         }
 
-        /// The middle of some text in the window.
-        fn find(&self, text: &str) -> Option<Pos2> {
-            self.shapes.iter().find_map(|s| match &s.shape {
+        /// The middle of each place some text is in the window.
+        fn find_all(&self, text: &str) -> Vec<Pos2> {
+            let spot = |s: &egui::epaint::ClippedShape| match &s.shape {
                 egui::Shape::Text(t) if t.galley.text() == text => {
                     Some(t.pos + t.galley.size() / 2.0)
                 }
                 _ => None,
-            })
+            };
+            self.shapes.iter().filter_map(spot).collect()
+        }
+
+        fn find(&self, text: &str) -> Option<Pos2> {
+            self.find_all(text).first().copied()
         }
 
         fn item(&self, i: usize) -> &Item {
@@ -962,6 +1291,82 @@ mod tests {
         assert!(b.item(0).size > 0.15 && b.item(0).x == x, "{}", b.item(0).size);
         b.click(b.find("Center").unwrap());
         assert_eq!(b.item(0).align, Align::Center);
+    }
+
+    #[test]
+    fn typed_color_codes_work_and_undo_in_one_step() {
+        let mut b = Bench::new(vec![text(0.0)]);
+        let old = b.draft.theme.front;
+        b.click(b.find("#FFB347").unwrap());
+        b.key(Key::A, Modifiers::CTRL);
+        for part in ["#12", "AB", "ef"] {
+            b.frame(vec![Event::Text(part.into())]);
+            b.frame(vec![]);
+            if part == "AB" {
+                assert_eq!(b.draft.theme.front, old, "not complete yet");
+            }
+        }
+        assert_eq!(b.draft.theme.front, Color32::from_rgb(0x12, 0xab, 0xef));
+        b.click(b.at(0.0, 0.45)); // somewhere else
+        assert!(b.find("#12ABEF").is_some());
+        assert_eq!(b.draft.undo.len(), 1);
+        b.key(Key::Z, Modifiers::CTRL);
+        assert_eq!(b.draft.theme.front, old);
+    }
+
+    #[test]
+    fn a_clock_and_a_reading_get_different_colors() {
+        let cpu = Kind::Value { source: Source::Cpu, before: String::new() };
+        let mut b = Bench::new(vec![
+            Item::new(Kind::Time(TimeStyle::Hours24), -0.2, 0.1, 100),
+            Item::new(cpu, 0.2, 0.1, 100),
+            text(0.0),
+        ]);
+        b.draft.theme.front = Color32::from_rgb(1, 1, 1);
+        b.frame(vec![]);
+        for (y, code) in [(-0.2, "#FF0000"), (0.2, "#00FF00")] {
+            b.click(b.at(0.0, y));
+            // The item's own box is the lower one; the theme's is above it.
+            let boxes = b.find_all("#010101");
+            assert_eq!(boxes.len(), 2);
+            b.click(boxes.into_iter().max_by(|a, b| a.y.total_cmp(&b.y)).unwrap());
+            b.key(Key::A, Modifiers::CTRL);
+            b.frame(vec![Event::Text(code.into())]);
+            b.frame(vec![]);
+        }
+        assert!(b.item(0).paint == Paint::Plain(Color32::from_rgb(255, 0, 0)));
+        assert!(b.item(1).paint == Paint::Plain(Color32::from_rgb(0, 255, 0)));
+        assert!(b.item(2).paint == Paint::Theme);
+        assert_eq!(b.draft.theme.front, Color32::from_rgb(1, 1, 1));
+    }
+
+    #[test]
+    fn palettes_recolor_everything_but_value_colors() {
+        let levels = Paint::Levels(Levels::default());
+        let mut follows = Item::new(Kind::Ring(Source::Cpu), 0.0, 0.5, 100);
+        follows.paint = levels;
+        let mut b = Bench::new(vec![Item::new(Kind::Bar(Source::Cpu), 0.0, 0.5, 100), follows]);
+        b.draft.theme.fade = Some(Fade { to: FADE_TO, outward: true });
+        b.frame(vec![]);
+        b.click(b.find("Palettes").unwrap());
+        b.click(b.find("Ember").unwrap());
+        let [back, main, gauge, _] = PALETTES[1].colors();
+        let theme = &b.draft.theme;
+        assert_eq!((theme.back, theme.front, theme.fade), (back, main, None));
+        assert!(b.item(0).paint == Paint::Plain(gauge) && b.item(1).paint == levels);
+    }
+
+    #[test]
+    fn value_colors_show_limits_in_the_chosen_unit() {
+        let mut ring = Item::new(Kind::Ring(Source::CpuTemperature), 0.0, 0.5, 100);
+        ring.paint = Paint::Levels(Levels::default());
+        let mut b = Bench::new(vec![ring]);
+        b.click(b.at(0.24, 0.0));
+        assert!(b.find("60°C").is_some() && b.find("85°C").is_some());
+        b.cfg.fahrenheit = true;
+        b.frame(vec![]);
+        assert!(b.find("140°F").is_some() && b.find("185°F").is_some());
+        assert!(b.item(0).paint == Paint::Levels(Levels::default()), "only shown differently");
     }
 
     #[test]

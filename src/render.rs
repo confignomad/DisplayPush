@@ -26,6 +26,31 @@ impl Renderer {
 
     /// RGB, 3 bytes per pixel, with the Rotate and Image flip settings applied.
     pub fn render(&mut self, theme: &ThemeEntry, cfg: &AppConfig, data: &Readings) -> Vec<u8> {
+        let canvas = self.canvas(theme, cfg, data, true);
+        let round = |p: &[f32; 4]| [p[0], p[1], p[2]].map(|c| c.round() as u8);
+        let pixels: Vec<[u8; 3]> = canvas.iter().map(round).collect();
+        orient(&pixels, cfg.rotate, cfg.flip).concat()
+    }
+
+    /// Only what goes on top of the background, as RGBA.
+    pub fn render_over(&mut self, theme: &ThemeEntry, cfg: &AppConfig, data: &Readings) -> Vec<u8> {
+        let canvas = self.canvas(theme, cfg, data, false);
+        let separate = |p: &[f32; 4]| {
+            // egui's colors are multiplied by their opacity; undo that.
+            let [r, g, b] = [p[0], p[1], p[2]].map(|c| (c * 255.0 / p[3].max(1.0)).min(255.0));
+            [r, g, b, p[3]].map(|c| c.round() as u8)
+        };
+        let pixels: Vec<[u8; 4]> = canvas.iter().map(separate).collect();
+        orient(&pixels, cfg.rotate, cfg.flip).concat()
+    }
+
+    fn canvas(
+        &mut self,
+        theme: &ThemeEntry,
+        cfg: &AppConfig,
+        data: &Readings,
+        background: bool,
+    ) -> Vec<[f32; 4]> {
         fonts::sync(&self.ctx);
         let size = Vec2::new(WIDTH as f32, HEIGHT as f32);
         let input = RawInput {
@@ -37,7 +62,10 @@ impl Renderer {
                 .frame(egui::Frame::none())
                 .show(ctx, |ui| {
                     let screen = Rect::from_min_size(Pos2::ZERO, size);
-                    layout::draw_theme(ui.painter(), screen, theme, cfg.fahrenheit, data);
+                    if background {
+                        layout::draw_background(ui.painter(), screen, theme);
+                    }
+                    layout::draw_items(ui.painter(), screen, theme, cfg.fahrenheit, data);
                 });
         });
         for (id, delta) in &out.textures_delta.set {
@@ -62,7 +90,7 @@ impl Renderer {
                 }
             }
         }
-        let mut canvas = vec![[0.0f32; 3]; WIDTH * HEIGHT];
+        let mut canvas = vec![[0.0f32; 4]; WIDTH * HEIGHT];
         for part in self.ctx.tessellate(out.shapes, out.pixels_per_point) {
             if let Primitive::Mesh(mesh) = part.primitive {
                 self.fill_mesh(&mut canvas, &mesh, part.clip_rect);
@@ -71,10 +99,10 @@ impl Renderer {
         for id in &out.textures_delta.free {
             self.textures.remove(id);
         }
-        orient(&canvas, cfg.rotate, cfg.flip)
+        canvas
     }
 
-    fn fill_mesh(&self, canvas: &mut [[f32; 3]], mesh: &Mesh, clip: Rect) {
+    fn fill_mesh(&self, canvas: &mut [[f32; 4]], mesh: &Mesh, clip: Rect) {
         let Some(texture) = self.textures.get(&mesh.texture_id) else { return };
         for t in mesh.indices.chunks_exact(3) {
             let [a, b, c] = [t[0], t[1], t[2]].map(|i| mesh.vertices[i as usize]);
@@ -89,7 +117,7 @@ impl Renderer {
 }
 
 fn fill_triangle(
-    canvas: &mut [[f32; 3]],
+    canvas: &mut [[f32; 4]],
     texture: &ColorImage,
     v: [Vertex; 3],
     area: f32,
@@ -125,7 +153,7 @@ fn fill_triangle(
             // egui colors are premultiplied by alpha.
             let keep = 1.0 - src(3) / 255.0;
             let dst = &mut canvas[y * WIDTH + x];
-            for c in 0..3 {
+            for c in 0..4 {
                 dst[c] = (src(c) + dst[c] * keep).min(255.0);
             }
         }
@@ -141,9 +169,9 @@ fn owns_edge(a: Pos2, b: Pos2) -> bool {
 }
 
 /// Rotates clockwise, then flips (0 none, 1 horizontal, 2 vertical, 3 both).
-fn orient(canvas: &[[f32; 3]], rotate: i32, flip: u8) -> Vec<u8> {
+pub fn orient<T: Copy>(canvas: &[T], rotate: i32, flip: u8) -> Vec<T> {
     let (mx, my) = (WIDTH - 1, HEIGHT - 1);
-    let mut out = Vec::with_capacity(WIDTH * HEIGHT * 3);
+    let mut out = Vec::with_capacity(WIDTH * HEIGHT);
     for y in 0..HEIGHT {
         for x in 0..WIDTH {
             let x = if flip & 1 != 0 { mx - x } else { x };
@@ -154,7 +182,7 @@ fn orient(canvas: &[[f32; 3]], rotate: i32, flip: u8) -> Vec<u8> {
                 270 => (my - y, x),
                 _ => (x, y),
             };
-            out.extend(canvas[sy * WIDTH + sx].map(|c| c.round() as u8));
+            out.push(canvas[sy * WIDTH + sx]);
         }
     }
     out
@@ -173,7 +201,7 @@ mod tests {
     fn theme_fills_the_circle_and_leaves_corners_black() {
         let mut theme = crate::built_in_themes().remove(0);
         theme.items = layout::Classic { ram: true, clock: true, ..Default::default() }.items();
-        let data = Readings { cpu: Some(42.0), ram: Some(37.0), cpu_temp_c: Some(58.0) };
+        let data = Readings { cpu: Some(42.0), ram: Some(37.0), cpu_temp_c: Some(58.0), ..Default::default() };
         let rgb = Renderer::new()
             .render(&theme, &AppConfig::default(), &data);
         assert_eq!(rgb.len(), WIDTH * HEIGHT * 3);
@@ -191,8 +219,53 @@ mod tests {
     }
 
     #[test]
+    fn gauges_fade_and_follow_the_value() {
+        use crate::layout::{Item, Kind, Levels, Paint, Source};
+        let (red, blue) = (egui::Color32::RED, egui::Color32::BLUE);
+        let mut theme = crate::built_in_themes().remove(0);
+        theme.back = egui::Color32::BLACK;
+        let mut bar = Item::new(Kind::Bar(Source::Ram), 0.0, 0.5, 100);
+        bar.paint = Paint::Fade(red, blue);
+        let mut ring = Item::new(Kind::Ring(Source::Ram), 0.0, 0.84, 100);
+        ring.paint = bar.paint;
+        theme.items = vec![bar, ring];
+        let mut renderer = Renderer::new();
+        let mut draw = |t: &ThemeEntry, ram: f32| {
+            let data = Readings { ram: Some(ram), ..Default::default() };
+            renderer.render(t, &AppConfig::default(), &data)
+        };
+        let rgb = draw(&theme, 100.0);
+        let (left, right) = (pixel(&rgb, 130, 240), pixel(&rgb, 350, 240));
+        assert!(left[0] > 220 && left[2] < 35 && right[2] > 220 && right[0] < 35);
+        // The ring starts at the lower left; its top is halfway.
+        let top = pixel(&rgb, 240, 50);
+        assert!(top[0].abs_diff(128) < 12 && top[2].abs_diff(128) < 12, "{top:?}");
+        assert!(pixel(&rgb, 110, 370)[0] > 220, "{:?}", pixel(&rgb, 110, 370));
+        assert!(pixel(&rgb, 370, 370)[2] > 220, "{:?}", pixel(&rgb, 370, 370));
+        // A quarter full, the colors stay where they were.
+        let part = draw(&theme, 25.0);
+        assert_eq!(pixel(&part, 130, 240), left);
+        assert!(pixel(&part, 350, 240)[2] < 70, "empty part is dim");
+
+        for item in &mut theme.items {
+            item.paint = Paint::Levels(Levels::default());
+        }
+        for (ram, index) in [(30.0, 0), (70.0, 1), (95.0, 2)] {
+            let want = Levels::default().colors[index];
+            let rgb = draw(&theme, ram);
+            assert_eq!(pixel(&rgb, 130, 240), [want.r(), want.g(), want.b()]);
+        }
+
+        theme.items.clear();
+        theme.fade = Some(crate::picture::Fade { to: red, outward: false });
+        let rgb = draw(&theme, 0.0);
+        assert!(pixel(&rgb, 240, 20)[0] < 20 && pixel(&rgb, 240, 460)[0] > 235);
+        assert_eq!(pixel(&rgb, 2, 2), [0; 3], "corners stay black");
+    }
+
+    #[test]
     fn items_use_their_own_font_color_and_alignment() {
-        use crate::layout::{Align, Item, Kind};
+        use crate::layout::{Align, Item, Kind, Paint};
         let dir = std::env::temp_dir().join("displaypush-render-font-test");
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("font.ttf");
@@ -217,7 +290,7 @@ mod tests {
         // Added while running, like in the app. Every letter is equally wide.
         fonts::add(&dir.join("fonts"), &file).unwrap();
         theme.items[0].font = "Hack".into();
-        theme.items[0].color = Some(egui::Color32::RED);
+        theme.items[0].paint = Paint::Plain(egui::Color32::RED);
         let wide = draw(&theme);
         assert!(wide.1 - wide.0 > (standard.1 - standard.0) * 3 / 2, "{standard:?} {wide:?}");
         assert!(!wide.2, "only red");
@@ -298,7 +371,7 @@ mod tests {
         canvas[0] = [255.0; 3];
         let lit = |rotate, flip| {
             let out = orient(&canvas, rotate, flip);
-            let i = out.iter().position(|b| *b == 255).unwrap() / 3;
+            let i = out.iter().position(|p| p[0] == 255.0).unwrap();
             (i % WIDTH, i / WIDTH)
         };
         assert_eq!(lit(0, 0), (0, 0));

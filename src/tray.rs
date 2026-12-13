@@ -18,24 +18,28 @@ use windows_sys::Win32::System::Threading::{
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, IsIconic, PostMessageW, SetForegroundWindow, ShowWindow, ASFW_ANY,
-    SW_HIDE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, WM_CLOSE, WM_PAINT,
+    SW_HIDE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, WM_APP, WM_CLOSE, WM_PAINT,
 };
 
-const ICON: usize = 32;
+/// Our own message: hide the window.
+const HIDE: u32 = WM_APP + 1;
 
 /// Another copy signals this to have the open one show its window. Held until
 /// the app exits. It's a Windows handle, kept as a number so threads can share it.
 pub struct OnlyCopy(usize);
 
 impl OnlyCopy {
-    /// None if DisplayPush is already open. That copy is asked to show itself.
-    pub fn claim() -> Option<Self> {
+    /// None if DisplayPush is already open. With `show_other`, that copy is
+    /// asked to show itself.
+    pub fn claim(show_other: bool) -> Option<Self> {
         // SAFETY: plain Windows calls with a constant name and no pointers kept.
         unsafe {
             let event = CreateEventW(std::ptr::null(), 0, 0, w!("Local\\DisplayPush-show"));
             if !event.is_null() && GetLastError() == ERROR_ALREADY_EXISTS {
-                AllowSetForegroundWindow(ASFW_ANY);
-                SetEvent(event);
+                if show_other {
+                    AllowSetForegroundWindow(ASFW_ANY);
+                    SetEvent(event);
+                }
                 return None;
             }
             Some(Self(event as usize))
@@ -79,7 +83,7 @@ impl Window {
 
 /// eframe only acts on a close when the window next redraws, which a hidden or
 /// minimized one never does. So every close asks for that as well.
-unsafe extern "system" fn redraw_after_close(
+unsafe extern "system" fn window_fixes(
     window: *mut c_void,
     message: u32,
     w: usize,
@@ -89,6 +93,10 @@ unsafe extern "system" fn redraw_after_close(
 ) -> isize {
     if message == WM_CLOSE {
         PostMessageW(window, WM_PAINT, 0, 0);
+    }
+    if message == HIDE {
+        ShowWindow(window, SW_HIDE);
+        return 0;
     }
     DefSubclassProc(window, message, w, l)
 }
@@ -107,7 +115,7 @@ impl Tray {
             _ => return Err(String::from("the window has no handle")),
         };
         // SAFETY: called on the window's own thread, and the function lives forever.
-        unsafe { SetWindowSubclass(window.handle(), Some(redraw_after_close), 1, 0) };
+        unsafe { SetWindowSubclass(window.handle(), Some(window_fixes), 1, 0) };
         std::thread::spawn(move || {
             // SAFETY: the event stays open until the app exits.
             while unsafe { WaitForSingleObject(only.0 as *mut c_void, INFINITE) } == WAIT_OBJECT_0 {
@@ -138,8 +146,9 @@ impl Tray {
                 window.show();
             }
         }));
-        let size = ICON as u32;
-        let icon = Icon::from_rgba(icon_pixels(), size, size).map_err(|e| e.to_string())?;
+        let icon = image::load_from_memory(crate::ICON).map_err(|e| e.to_string())?;
+        let icon = icon.resize(32, 32, image::imageops::FilterType::Lanczos3).into_rgba8();
+        let icon = Icon::from_rgba(icon.into_raw(), 32, 32).map_err(|e| e.to_string())?;
         let icon = TrayIconBuilder::new()
             .with_tooltip("DisplayPush")
             .with_icon(icon)
@@ -154,26 +163,22 @@ impl Tray {
         self.window.hide();
     }
 
+    /// For the first frame. eframe shows the window right after it, so this
+    /// hides it again then. It's minimized by that time, so it doesn't flash.
+    pub fn start_hidden(&self) {
+        self.window.hide();
+        // SAFETY: Windows checks the window handle itself.
+        unsafe { PostMessageW(self.window.handle(), HIDE, 0, 0) };
+    }
+
+    /// Goes back on Quit and shows the window, to ask about unsaved work.
+    pub fn stay(&self) {
+        self.quitting.store(false, Ordering::Relaxed);
+        self.window.show();
+    }
+
     /// Quit was picked from the icon's menu.
     pub fn quitting(&self) -> bool {
         self.quitting.load(Ordering::Relaxed)
     }
-}
-
-/// A dark disc with a gauge ring, like the app's themes.
-fn icon_pixels() -> Vec<u8> {
-    let middle = (ICON as f32 - 1.0) / 2.0;
-    let mut out = Vec::with_capacity(ICON * ICON * 4);
-    for y in 0..ICON {
-        for x in 0..ICON {
-            let (dx, dy) = (x as f32 - middle, y as f32 - middle);
-            let far = dx.hypot(dy);
-            // The gap is the quarter at the bottom.
-            let on_ring = (far - 11.0).abs() < 2.5 && dy < dx.abs();
-            let color = if on_ring { crate::ACCENT } else { crate::SIDEBAR_BG };
-            let edge = ((16.0 - far).clamp(0.0, 1.0) * 255.0) as u8;
-            out.extend_from_slice(&[color.r(), color.g(), color.b(), edge]);
-        }
-    }
-    out
 }

@@ -8,6 +8,7 @@ A `.displaypush` file is an ordinary ZIP file:
 |---|---|
 | `panel.json` | The theme's settings. Required. |
 | `picture-1.jpg`, `picture-2.png`, … | The pictures, if the theme has any. Each is stored once. |
+| `video.mp4` | The background video, if there is one. H.264, at most 15 seconds and 30 MB, no sound. |
 
 ## panel.json
 
@@ -41,11 +42,13 @@ A `.displaypush` file is an ordinary ZIP file:
 | `version` | `2`. Required. DisplayPush refuses files with a higher number than it knows. |
 | `name` | Shown in the app, cut to 60 characters on import. Required. |
 | `background`, `foreground` | Colors as `#RRGGBB`. Required. Items use the foreground color unless they have their own. |
+| `background_fade` | What the background changes to: `to` is a color, and `outward` is `true` for center out or `false` for top to bottom. One plain color if left out. |
 | `picture` | The background picture. Leave it out for a plain background. |
 | `picture.zoom` | 0.2 to 5. At 1, the picture's shorter side fills the screen. |
 | `picture.x`, `picture.y` | Distance from the center in screen widths, -2.5 to 2.5. Right and down are positive. |
 | `picture.rotate` | Degrees clockwise, -180 to 180. |
 | `picture.darken` | Percent, 0 to 90. |
+| `picture.video` | `video.mp4`, if a video plays in place of the picture. The picture is a still from it, and the position, zoom, turn and darkening apply to both. Optional; earlier versions of the app show the still. |
 | `items` | What to draw, bottom layer first. At most 100. |
 
 Picture names must be `picture-` with one to three digits, or just `picture`, then `.jpg` or
@@ -62,9 +65,20 @@ Every item has:
 | `size` | Letter height for text, otherwise the width, in screen widths. 0.02 to 1.5. Required. |
 | `opacity` | Percent, 0 to 100. 100 if left out. |
 | `color` | `#RRGGBB`. Follows `foreground` if left out. Images ignore it. |
+| `fade_to` | Rings and bars, together with `color`: the color at the full end. |
+| `levels` | Values, rings and bars, instead of `color`: colors that follow the reading. See below. |
 | `font` | Text only: the font's family name. The app's standard font if left out. |
 | `bold` | Text only: `true` or `false`. `false` if left out. |
 | `align` | Text only: `left`, `center` or `right`. `center` if left out. |
+
+`levels` has three `colors` and two `limits`. This one is green, yellow from 60 and red from 85:
+
+```json
+"levels": { "colors": ["#46D282", "#FFC846", "#FF4B4B"], "limits": [60, 85] }
+```
+
+Limits are in percent, or °C for temperatures, from 0 to 120. The first color is also used
+when there's no reading.
 
 With `align` set to `left` or `right`, `x` is the position of the text's left or right end instead
 of its center.
@@ -79,7 +93,7 @@ of its center.
 | `ticks` | 60 marks around the edge | |
 | `image` | A picture | `file` |
 
-`source` is `cpu`, `ram` or `cpu_temperature`. Rings and bars are full at 100% or 100 °C.
+`source` is `cpu`, `ram`, `cpu_temperature`, `gpu`, `gpu_memory` or `gpu_temperature`. Rings and bars are full at 100% or 100 °C.
 
 Numbers outside their range are moved to the nearest allowed value. Fields DisplayPush doesn't
 know are ignored.
@@ -90,14 +104,12 @@ know are ignored.
 - More than 50 files inside the ZIP, 20 pictures or 100 items
 - Kinds of items it doesn't know
 - File paths that lead outside the ZIP, such as `../name` or `C:\name`
+- A video over 30 MB or 15 seconds, or one Windows can't read
 - Damaged files, and pictures that aren't a PNG or JPG of at most 120 megapixels
 
 Import reads the file in memory. It never unpacks to disk and never runs anything from it.
 
 ## Fonts
-
-The fonts that come with DisplayPush are always there: `Barlow`, `Bebas Neue`, `Chakra Petch`,
-`DSEG7 Classic`, `IBM Plex Mono`, `Rajdhani` and `Share Tech Mono`.
 
 Files hold a font's name, never the font itself, because most font licenses don't allow sharing it.
 If the font isn't on the PC, the text is drawn with the app's standard font, and the editor says

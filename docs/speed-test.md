@@ -5,7 +5,7 @@ Measured December 12, 2026 on the real 2.1" screen (`chs_5inch.dev1_rom1.89`) wi
 
 **Status:** speeds measured. Ron agreed to the recommendation below on December 12, 2026.
 He also confirmed that the five test squares, drawn only with partial updates, were in the right
-places and colors. Still open: whether the screen can play stored video.
+places and colors. The screen can also play stored video; see the last section.
 
 ## Speeds
 
@@ -44,14 +44,27 @@ the screen doesn't report that.
   play video stored on it. If it can't, choose between a small video window (160×160 at about
   30 a second, 240×240 at about 14) and dropping M5.
 
-## Stored video: not known yet
+## Stored video: yes
 
-The MIT source we use documents no command for it, and we don't guess commands. To find out we
-need a USB capture (USBPcap with Wireshark) of the screen's original software doing this:
+Tested December 12, 2026 on the same screen with `displaypush --video-test clip.mp4`. The test
+stores a clip, plays it with an overlay on top, then removes it.
 
-1. Connect to the screen.
-2. Upload one short video, about 5 seconds.
-3. Play it, let it loop twice, then stop it.
+| Test | Result |
+|---|---|
+| Store a 73 KB clip (480×480, 30 a second, H.264 Main, 2 seconds) | 1.5 s, including checks |
+| Video alone | 29.8 pictures a second |
+| Video with a still overlay | 29.8 pictures a second |
+| Video with 40 overlay updates | 29.9 pictures a second, slowest update 21 ms |
+| Storage after the test | Empty, as before |
 
-If the original software can't put a video on this screen, the answer is most likely no and no
-capture is needed. Keep capture files out of the repo.
+The rates are the screen's own count. Not checked yet: how it looks to the eye, and clips near the
+size limit.
+
+Good to know:
+
+- The clip was made with the H.264 encoder in Windows. No FFmpeg is needed.
+- Others report that the folder holds about 1.2 MB, and that a bigger file is cut short without an
+  error. DisplayPush allows 1.1 MB in total and checks the size after storing.
+- DisplayPush only deletes files whose names start with `displaypush-`.
+- The command facts come from two open pull requests (348 and 1150) of
+  mathoudebine/turing-smart-screen-python, which is GPL-3.0. Only the facts were used, not the code.

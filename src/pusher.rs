@@ -3,14 +3,16 @@
 // Two threads: one draws frames, one owns the COM port. They're joined by a
 // short queue, so a slow or missing screen never freezes the window.
 
+use std::ops::ControlFlow;
 use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+use crate::clip::ForScreen;
 use crate::render::Renderer;
 use crate::sensors::Sensors;
 use crate::serial::{self, crop, Connection, ScreenPort, HEIGHT, WIDTH};
-use crate::{AppConfig, ThemeEntry};
+use crate::{video, AppConfig, ThemeEntry};
 
 /// One waiting frame is enough: more would only show older readings.
 const FRAME_QUEUE_SIZE: usize = 1;
@@ -20,6 +22,8 @@ const TICK: Duration = Duration::from_millis(50);
 const RETRY: Duration = Duration::from_secs(2);
 /// With nothing new to draw, ping this often to notice an unplugged screen.
 const PING: Duration = Duration::from_secs(3);
+/// A playing video that shows no new pictures this long has stopped.
+const STALLED: Duration = Duration::from_secs(6);
 
 /// Changes are looked for in squares this size.
 const TILE: usize = 24;
@@ -34,7 +38,7 @@ pub enum Mode {
     Live,
     /// Keeps the last live frame on the screen.
     Paused,
-    /// One frame from Upload, kept on the screen.
+    /// One frame from Show once, kept on the screen.
     Single,
 }
 
@@ -49,20 +53,52 @@ pub struct Status {
     /// How many of those only sent the parts that changed.
     pub partial_sent: u64,
     pub message: String,
+    /// Making or storing a video, which takes a few seconds.
+    pub preparing: bool,
 }
 
 struct Shared {
     status: Status,
     scene: Option<(ThemeEntry, AppConfig)>,
     draw_once: bool,
-    /// Bumped by Stop and Upload, so frames queued before them are dropped.
+    /// Bumped by Stop and Show once, so frames queued before them are dropped.
     generation: u64,
+    /// Key of a video that couldn't be played. Its still picture is shown.
+    failed_video: Option<String>,
 }
 
 #[derive(Clone)]
 pub struct Pusher(Arc<Mutex<Shared>>);
 
-type Frame = (u64, Vec<u8>);
+#[derive(Clone, PartialEq)]
+enum Frame {
+    /// The whole picture, as RGB.
+    Picture(Vec<u8>),
+    /// What goes over a playing video, as RGBA.
+    Over(ForScreen, Vec<u8>),
+}
+
+/// A video on the screen, and how it's doing.
+struct Playing {
+    updates: u32,
+    /// The screen's picture count, and when it last changed.
+    count: Option<usize>,
+    moved: Instant,
+}
+
+impl Playing {
+    fn check(&mut self, status: &str) -> Result<(), String> {
+        let count = video::rendered(status);
+        if count != self.count {
+            self.count = count;
+            self.moved = Instant::now();
+        }
+        if self.moved.elapsed() > STALLED {
+            return Err(String::from("the video stopped"));
+        }
+        Ok(())
+    }
+}
 
 impl Pusher {
     pub fn new(sensors: Sensors) -> Self {
@@ -73,11 +109,13 @@ impl Pusher {
                 shown: false,
                 frames_sent: 0,
                 partial_sent: 0,
-                message: String::from("Press Start to show the theme on the screen."),
+                message: String::from("The screen is off."),
+                preparing: false,
             },
             scene: None,
             draw_once: false,
             generation: 0,
+            failed_video: None,
         })));
         let (tx, rx) = sync_channel(FRAME_QUEUE_SIZE);
         let draw = pusher.clone();
@@ -104,6 +142,7 @@ impl Pusher {
         let mut s = self.lock();
         s.status.mode = Mode::Live;
         s.draw_once = false;
+        s.failed_video = None;
     }
 
     pub fn pause(&self) {
@@ -117,6 +156,7 @@ impl Pusher {
         s.status.shown = false;
         s.draw_once = true;
         s.generation += 1;
+        s.failed_video = None;
     }
 
     pub fn stop(&self) {
@@ -136,11 +176,11 @@ impl Pusher {
         }
     }
 
-    fn draw_loop(&self, tx: SyncSender<Frame>, mut renderer: Renderer, sensors: Sensors) {
+    fn draw_loop(&self, tx: SyncSender<(u64, Frame)>, mut renderer: Renderer, sensors: Sensors) {
         let mut last: Option<Instant> = None;
         loop {
             std::thread::sleep(TICK);
-            let (generation, theme, cfg) = {
+            let (generation, theme, cfg, failed) = {
                 let mut s = self.lock();
                 let Some((theme, cfg)) = s.scene.clone() else { continue };
                 let interval =
@@ -152,31 +192,37 @@ impl Pusher {
                     continue;
                 }
                 s.draw_once = false;
-                (s.generation, theme, cfg)
+                (s.generation, theme, cfg, s.failed_video.clone())
             };
             last = Some(Instant::now());
-            let rgb = renderer.render(&theme, &cfg, &sensors.read());
+            let data = sensors.read();
+            let video = ForScreen::of(&theme, &cfg).filter(|v| failed.as_ref() != Some(&v.key()));
+            let frame = match video {
+                Some(video) => Frame::Over(video, renderer.render_over(&theme, &cfg, &data)),
+                None => Frame::Picture(renderer.render(&theme, &cfg, &data)),
+            };
             // If the queue is full, the screen is behind, so skip this frame.
-            let _ = tx.try_send((generation, rgb));
+            let _ = tx.try_send((generation, frame));
         }
     }
 
-    fn send_loop(&self, rx: Receiver<Frame>) {
+    fn send_loop(&self, rx: Receiver<(u64, Frame)>) {
         let mut conn: Option<Connection> = None;
-        let mut frame: Option<Vec<u8>> = None;
+        let mut frame: Option<Frame> = None;
         let mut shown = false;
         // What the screen holds now, if known.
-        let mut on_screen: Option<Vec<u8>> = None;
+        let mut on_screen: Option<Frame> = None;
+        let mut playing: Option<Playing> = None;
         let mut brightness_sent: Option<u8> = None;
         let mut last_io = Instant::now();
         loop {
             match rx.recv_timeout(TICK) {
-                Ok((generation, rgb)) => {
+                Ok((generation, new)) => {
                     let mut s = self.lock();
                     if generation == s.generation {
                         // Skip the transfer when nothing changed.
-                        if frame.as_ref() != Some(&rgb) {
-                            frame = Some(rgb);
+                        if frame.as_ref() != Some(&new) {
+                            frame = Some(new);
                             shown = false;
                         }
                         s.status.shown = shown;
@@ -195,8 +241,13 @@ impl Pusher {
                 shown = false;
                 on_screen = None;
                 if let Some(mut c) = conn.take() {
-                    let message = match c.send_frame(&serial::solid(0, 0, 0)) {
-                        Ok(_) => String::from("Stopped. Screen blanked and COM port released."),
+                    let stopped = match playing.take() {
+                        Some(_) => c.stop_video(),
+                        None => Ok(()),
+                    };
+                    let black = serial::solid(0, 0, 0);
+                    let message = match stopped.and_then(|()| c.send_frame(&black)) {
+                        Ok(_) => String::from("The screen is off, and other programs can use it."),
                         Err(e) => format!("Stopped, but the screen wasn't blanked: {e}"),
                     };
                     drop(c);
@@ -217,6 +268,7 @@ impl Pusher {
                         conn = Some(c);
                         shown = false;
                         on_screen = None;
+                        playing = None;
                         brightness_sent = None;
                     }
                     Err(e) => {
@@ -233,20 +285,40 @@ impl Pusher {
                     brightness_sent = Some(level);
                     last_io = Instant::now();
                 }
-                if let Some(rgb) = frame.as_ref().filter(|_| !shown) {
-                    let areas = on_screen.take().and_then(|old| changed_areas(&old, rgb));
-                    let partial = areas.is_some();
-                    match areas {
-                        Some(areas) => {
-                            for [x, y, w, h] in areas {
-                                c.update_rect(x, y, w, h, &crop(rgb, x, y, w, h))?;
+                if let Some(new) = frame.as_ref().filter(|_| !shown) {
+                    let old = on_screen.take();
+                    let partial = match new {
+                        Frame::Picture(rgb) => {
+                            if playing.take().is_some() {
+                                c.stop_video()?;
+                                let text = format!("Connected on {}.", c.info.port);
+                                self.lock().status.message = text;
                             }
+                            send_picture(c, old.as_ref(), rgb)?
                         }
-                        None => {
-                            c.send_frame(rgb)?;
-                        }
-                    }
-                    on_screen = Some(rgb.clone());
+                        Frame::Over(video, rgba) => match (&old, &mut playing) {
+                            (Some(Frame::Over(shown, before)), Some(p)) if shown == video => {
+                                let (bytes, status) = c.update_overlay(before, rgba, p.updates)?;
+                                p.updates += u32::from(bytes > 0);
+                                p.check(&status)?;
+                                true
+                            }
+                            _ => {
+                                playing = None;
+                                if !self.start_video(c, video)? {
+                                    // Failed or no longer wanted: wait for
+                                    // the next frame.
+                                    frame = None;
+                                    last_io = Instant::now();
+                                    return Ok(());
+                                }
+                                let count = video::rendered(&c.start_overlay(rgba)?);
+                                playing = Some(Playing { updates: 0, count, moved: Instant::now() });
+                                false
+                            }
+                        },
+                    };
+                    on_screen = Some(new.clone());
                     shown = true;
                     last_io = Instant::now();
                     let mut s = self.lock();
@@ -256,7 +328,10 @@ impl Pusher {
                         s.status.shown = true;
                     }
                 } else if last_io.elapsed() >= PING {
-                    c.ping()?;
+                    let status = c.ping()?;
+                    if let Some(p) = &mut playing {
+                        p.check(&status)?;
+                    }
                     last_io = Instant::now();
                 }
                 Ok::<_, String>(())
@@ -274,6 +349,84 @@ impl Pusher {
         }
     }
 
+    /// Puts the video on the screen, unless it's there already, and plays it.
+    /// False if that didn't work or isn't wanted anymore. An error means the
+    /// screen is gone.
+    fn start_video(&self, c: &mut Connection, video: &ForScreen) -> Result<bool, String> {
+        let note = |text: String| self.lock().status.message = text;
+        let key = video.key();
+        self.lock().status.preparing = true;
+        let result = self.store_video(c, video, &key, &note).and_then(|name| {
+            let Some(name) = name else { return Ok(false) };
+            c.play_video(&name)?;
+            // Give the player a moment before drawing on top.
+            std::thread::sleep(Duration::from_millis(500));
+            Ok(true)
+        });
+        self.lock().status.preparing = false;
+        match result {
+            Ok(true) => {
+                note(format!("Connected on {}. The video is playing.", c.info.port));
+                Ok(true)
+            }
+            Ok(false) => Ok(false),
+            Err(e) => {
+                c.ping()?;
+                let mut s = self.lock();
+                s.failed_video = Some(key);
+                s.status.message = format!("Can't play the video, so its still picture is shown: {e}");
+                // Show once draws only one frame, so ask for another.
+                s.draw_once = s.status.mode == Mode::Single;
+                Ok(false)
+            }
+        }
+    }
+
+    /// The name of the video on the screen. None if it's no longer wanted.
+    fn store_video(
+        &self,
+        c: &mut Connection,
+        video: &ForScreen,
+        key: &str,
+        note: &dyn Fn(String),
+    ) -> Result<Option<String>, String> {
+        // The name holds the size, so one that was cut short isn't used.
+        let name = |size: usize| format!("{}{key}-{size}.mp4", video::OURS);
+        let stored = c.stored_videos()?;
+        if let Some((found, _)) = stored.iter().find(|(n, size)| *n == name(*size)) {
+            return Ok(Some(found.clone()));
+        }
+        let wanted = || {
+            let s = self.lock();
+            let now = s.scene.as_ref().and_then(|(theme, cfg)| ForScreen::of(theme, cfg));
+            s.status.mode != Mode::Off && now.is_some_and(|v| v.key() == key)
+        };
+        let mut last_io = Instant::now();
+        let made = video.make(&mut |part| {
+            note(format!("Preparing the video… {:.0}%", part * 100.0));
+            if last_io.elapsed() >= PING {
+                // If this fails, the next command does too and reports it.
+                let _ = c.ping();
+                last_io = Instant::now();
+            }
+            if wanted() { ControlFlow::Continue(()) } else { ControlFlow::Break(()) }
+        })?;
+        let Some(bytes) = made.filter(|_| wanted()) else { return Ok(None) };
+        note(String::from("Storing the video on the screen…"));
+        c.stop_video()?;
+        // Keep earlier ones while they fit, so going back to them is quick.
+        let mut used: usize = stored.iter().map(|(_, size)| size).sum();
+        for (old, size) in stored.iter().filter(|(n, _)| video::is_ours(n)) {
+            if used + bytes.len() > video::MAX_STORED {
+                c.delete_video(old)?;
+                used -= size;
+            }
+        }
+        let name = name(bytes.len());
+        c.store_video(&name, &bytes)?;
+        Ok(Some(name))
+    }
+
     /// Sleeps, but returns early when Stop is pressed.
     fn wait_while_on(&self, time: Duration) {
         let start = Instant::now();
@@ -281,6 +434,22 @@ impl Pusher {
             std::thread::sleep(TICK);
         }
     }
+}
+
+/// True if only the changed parts had to be sent.
+fn send_picture(c: &mut Connection, old: Option<&Frame>, rgb: &[u8]) -> Result<bool, String> {
+    let areas = match old {
+        Some(Frame::Picture(old)) => changed_areas(old, rgb),
+        _ => None,
+    };
+    let Some(areas) = areas else {
+        c.send_frame(rgb)?;
+        return Ok(false);
+    };
+    for [x, y, w, h] in areas {
+        c.update_rect(x, y, w, h, &crop(rgb, x, y, w, h))?;
+    }
+    Ok(true)
 }
 
 /// The parts that differ, as x, y, width, height. None if most of it changed.
@@ -404,6 +573,119 @@ mod tests {
         p.stop_and_wait(Duration::from_secs(5));
     }
 
+    /// Needs the real screen: `cargo test --release plays_video -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn plays_video_on_the_real_screen() {
+        use crate::clip::Clip;
+        use crate::picture::{BackImage, Picture};
+        // Detailed moving pictures, so the file gets close to the limit.
+        let make = |seconds: usize, shift: u32| {
+            let mut w = crate::media::Writer::new(640, 480, 5_000_000).unwrap();
+            for i in 0..seconds as u32 * 30 {
+                let image = image::RgbaImage::from_fn(640, 480, |x, y| {
+                    let (a, b) = (x + i * 3 + shift, y + i);
+                    image::Rgba([(a / 2) as u8, ((a ^ b) & 0xff) as u8, (b / 2) as u8, 255])
+                });
+                w.add(image.as_raw()).unwrap();
+            }
+            let clip = Clip::from_bytes(w.finish().unwrap()).unwrap();
+            let still = Arc::new(Picture::none());
+            let mut theme = crate::built_in_themes().remove(0);
+            theme.image = Some(BackImage { clip: Some(Arc::new(clip)), ..BackImage::new(still) });
+            theme
+        };
+        let (long, short) = (make(15, 0), make(4, 90));
+        let plain = crate::built_in_themes().remove(1);
+        let cfg = AppConfig::default();
+        let p = Pusher::new(Sensors::start());
+        let show = |what: &str, theme: &ThemeEntry| {
+            let before = p.status().frames_sent;
+            p.set_scene(theme, &cfg);
+            p.start();
+            let start = Instant::now();
+            let mut last = String::new();
+            loop {
+                let s = p.status();
+                if s.message != last {
+                    last = s.message.clone();
+                    if !last.contains('%') {
+                        println!("  {:5.1}s {last}", start.elapsed().as_secs_f32());
+                    }
+                }
+                assert!(!last.starts_with("Can't play") && !last.starts_with("Lost"), "{last}");
+                let video = theme.image.is_none() || last.contains("is playing");
+                if s.frames_sent > before && s.shown && video && !s.preparing {
+                    break;
+                }
+                assert!(start.elapsed() < Duration::from_secs(90), "{what}: {last}");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let took = start.elapsed().as_secs_f32();
+            println!("{what}: shown after {took:.1}s");
+            took
+        };
+        show("long clip", &long);
+        let before = p.status();
+        for _ in 0..300 {
+            std::thread::sleep(TICK);
+            let s = p.status();
+            assert!(s.link.is_some(), "{}", s.message);
+        }
+        let s = p.status();
+        println!("30 s of playing: {} updates", s.frames_sent - before.frames_sent);
+        assert_eq!(s.frames_sent - s.partial_sent, 1, "only the first is a full one");
+        show("plain theme", &plain);
+        assert!(show("long clip again", &long) < 6.0, "must not be stored twice");
+        p.stop_and_wait(Duration::from_secs(10));
+        println!("{}", p.status().message);
+        assert!(show("after Stop", &long) < 12.0, "must not be stored twice");
+        show("short clip", &short);
+        std::thread::sleep(Duration::from_secs(10));
+        show("plain theme", &plain);
+        // Stop while one is being prepared.
+        let other = make(15, 200);
+        p.set_scene(&other, &cfg);
+        std::thread::sleep(Duration::from_secs(2));
+        let start = Instant::now();
+        p.stop_and_wait(Duration::from_secs(20));
+        println!("Stop while preparing took {:.1}s: {}", start.elapsed().as_secs_f32(), p.status().message);
+        assert!(p.status().link.is_none());
+    }
+
+    /// Needs the real screen: `cargo test --release gif_for -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn loops_a_gif_for_ten_minutes() {
+        use crate::{clip::Clip, picture::BackImage};
+        let file = std::env::temp_dir().join("displaypush-loop-test.gif");
+        std::fs::write(&file, crate::media::tests::test_gif(200, 200, 20, 100)).unwrap();
+        let (still, clip) = Clip::part(&file, 0.0, 2.0).make(&mut |_| {}).unwrap();
+        std::fs::remove_file(&file).unwrap();
+        let mut theme = crate::built_in_themes().remove(0);
+        let image = BackImage::new(Arc::new(still));
+        theme.image = Some(BackImage { clip: Some(Arc::new(clip)), ..image });
+        let p = Pusher::new(Sensors::start());
+        p.set_scene(&theme, &AppConfig::default());
+        p.start();
+        let start = Instant::now();
+        while !p.status().message.contains("is playing") {
+            assert!(start.elapsed() < Duration::from_secs(60), "{}", p.status().message);
+            std::thread::sleep(TICK);
+        }
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(600) {
+            std::thread::sleep(TICK);
+            let s = p.status();
+            let at = start.elapsed().as_secs();
+            assert!(s.link.is_some() && s.message.contains("is playing"), "{at}s: {}", s.message);
+        }
+        let s = p.status();
+        println!("10 min: {} updates, {} full", s.frames_sent, s.frames_sent - s.partial_sent);
+        assert_eq!(s.frames_sent - s.partial_sent, 1, "never started over");
+        p.stop_and_wait(Duration::from_secs(10));
+    }
+
     /// Needs the real screen: `cargo test --release drives -- --ignored --nocapture`
     #[test]
     #[ignore]
@@ -449,7 +731,7 @@ mod tests {
         p.stop();
         wait("stop", &|s| s.link.is_none());
         println!("{}", p.status().message);
-        assert!(p.status().message.starts_with("Stopped. "));
+        assert!(p.status().message.starts_with("The screen is off"));
         // The port is free again.
         serial::probe(&mut |_| {}).unwrap();
     }

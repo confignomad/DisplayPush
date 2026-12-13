@@ -6,7 +6,7 @@
 use std::f32::consts::TAU;
 use std::sync::Arc;
 
-use egui::{Align2, Color32, FontId, Painter, Pos2, Rect, Rounding, Shape, Stroke, Vec2};
+use egui::{Align2, Color32, FontId, Mesh, Painter, Pos2, Rect, Rounding, Shape, Stroke, Vec2};
 use serde::{Deserialize, Serialize};
 
 use crate::picture::{self, Picture};
@@ -17,6 +17,8 @@ use crate::{fonts, ThemeEntry};
 pub const MAX_ITEMS: usize = 100;
 /// Item centers can sit a little outside the screen, but not get lost.
 pub const MAX_OFFSET: f32 = 0.6;
+/// The highest reading a color can start at, in percent or °C.
+pub const MAX_LIMIT: f32 = 120.0;
 pub const SIZE_RANGE: std::ops::RangeInclusive<f32> = 0.02..=1.5;
 
 // The ring sweeps three quarters of a circle, with the gap at the bottom.
@@ -33,38 +35,60 @@ pub enum Source {
     Cpu,
     Ram,
     CpuTemperature,
+    Gpu,
+    GpuMemory,
+    GpuTemperature,
 }
 
 impl Source {
-    pub const ALL: [Self; 3] = [Self::Cpu, Self::Ram, Self::CpuTemperature];
+    pub const ALL: [Self; 6] = [
+        Self::Cpu,
+        Self::Ram,
+        Self::CpuTemperature,
+        Self::Gpu,
+        Self::GpuMemory,
+        Self::GpuTemperature,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Cpu => "CPU usage",
             Self::Ram => "RAM usage",
             Self::CpuTemperature => "CPU temperature",
+            Self::Gpu => "GPU usage",
+            Self::GpuMemory => "GPU memory",
+            Self::GpuTemperature => "GPU temperature",
         }
     }
 
+    pub fn is_temperature(self) -> bool {
+        matches!(self, Self::CpuTemperature | Self::GpuTemperature)
+    }
+
     fn text(self, data: &Readings, fahrenheit: bool) -> String {
+        let value = self.value(data);
+        match (self.is_temperature(), fahrenheit) {
+            (false, _) => whole(value, "%"),
+            (true, false) => whole(value, "°C"),
+            (true, true) => whole(value.map(|c| c * 1.8 + 32.0), "°F"),
+        }
+    }
+
+    /// In percent or °C.
+    pub fn value(self, data: &Readings) -> Option<f32> {
         match self {
-            Self::Cpu => whole(data.cpu, "%"),
-            Self::Ram => whole(data.ram, "%"),
-            Self::CpuTemperature if fahrenheit => {
-                whole(data.cpu_temp_c.map(|c| c * 1.8 + 32.0), "°F")
-            }
-            Self::CpuTemperature => whole(data.cpu_temp_c, "°C"),
+            Self::Cpu => data.cpu,
+            Self::Ram => data.ram,
+            Self::CpuTemperature => data.cpu_temp_c,
+            Self::Gpu => data.gpu.usage,
+            Self::GpuMemory => data.gpu.memory,
+            Self::GpuTemperature => data.gpu.temp_c,
         }
     }
 
     /// 0 to 1, for rings and bars. A temperature fills them at 100 °C.
     fn fraction(self, data: &Readings) -> f32 {
-        let value = match self {
-            Self::Cpu => data.cpu,
-            Self::Ram => data.ram,
-            Self::CpuTemperature => data.cpu_temp_c,
-        };
-        value.unwrap_or(0.0).clamp(0.0, 100.0) / 100.0
+        self.value(data).unwrap_or(0.0).clamp(0.0, 100.0) / 100.0
     }
 }
 
@@ -110,6 +134,46 @@ pub enum Kind {
     Image(Arc<Picture>),
 }
 
+/// What color an item is.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Paint {
+    /// Follows the theme's color.
+    Theme,
+    Plain(Color32),
+    /// Changes along a ring or bar, from empty to full.
+    Fade(Color32, Color32),
+    /// Changes with the reading.
+    Levels(Levels),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Levels {
+    pub colors: [Color32; 3],
+    /// Where the second and third color start, in percent or °C.
+    pub limits: [f32; 2],
+}
+
+impl Default for Levels {
+    fn default() -> Self {
+        let color = Color32::from_rgb;
+        Self {
+            colors: [color(70, 210, 130), color(255, 200, 70), color(255, 75, 75)],
+            limits: [60.0, 85.0],
+        }
+    }
+}
+
+impl Levels {
+    /// Without a reading it's the first color.
+    fn at(&self, value: Option<f32>) -> Color32 {
+        match value {
+            Some(v) if v >= self.limits[1] => self.colors[2],
+            Some(v) if v >= self.limits[0] => self.colors[1],
+            _ => self.colors[0],
+        }
+    }
+}
+
 /// Which part of a text stays put when its length changes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -152,8 +216,7 @@ pub struct Item {
     pub size: f32,
     /// Percent.
     pub opacity: u8,
-    /// None follows the theme's color.
-    pub color: Option<Color32>,
+    pub paint: Paint,
     /// Family name. Empty is the standard font. Text only, like the next two.
     pub font: String,
     pub bold: bool,
@@ -168,7 +231,7 @@ impl Item {
             y,
             size,
             opacity,
-            color: None,
+            paint: Paint::Theme,
             font: String::new(),
             bold: false,
             align: Align::Center,
@@ -186,6 +249,14 @@ impl Item {
             Kind::Bar(source) => format!("Bar: {}", source.label()),
             Kind::Ticks => "Dial ticks".into(),
             Kind::Image(_) => "Image".into(),
+        }
+    }
+
+    /// The reading it shows, if any.
+    pub fn source(&self) -> Option<Source> {
+        match &self.kind {
+            Kind::Value { source, .. } | Kind::Ring(source) | Kind::Bar(source) => Some(*source),
+            _ => None,
         }
     }
 
@@ -285,8 +356,12 @@ pub fn draw_theme(
     fahrenheit: bool,
     data: &Readings,
 ) {
-    let (center, width) = (screen.center(), screen.width());
-    let radius = width / 2.0;
+    draw_background(painter, screen, theme);
+    draw_items(painter, screen, theme, fahrenheit, data);
+}
+
+pub fn draw_background(painter: &Painter, screen: Rect, theme: &ThemeEntry) {
+    let (center, radius) = (screen.center(), screen.width() / 2.0);
     match picture::texture(painter.ctx(), theme) {
         Some(texture) => {
             let mut shape =
@@ -299,6 +374,17 @@ pub fn draw_theme(
             painter.circle_filled(center, radius, theme.back);
         }
     }
+}
+
+/// Everything in front of the background.
+pub fn draw_items(
+    painter: &Painter,
+    screen: Rect,
+    theme: &ThemeEntry,
+    fahrenheit: bool,
+    data: &Readings,
+) {
+    let (center, radius) = (screen.center(), screen.width() / 2.0);
     let edge = |inset: f32, line: f32, color| {
         painter.circle_stroke(center, radius - inset, Stroke::new(line, color));
     };
@@ -322,13 +408,18 @@ fn draw_item(
     let area = bounds(painter, screen, item, fahrenheit, data);
     let (center, width) = (area.center(), area.width());
     let opacity = f32::from(item.opacity.min(100));
-    let full = item.color.unwrap_or(theme.front);
+    let (full, end) = match item.paint {
+        Paint::Theme => (theme.front, theme.front),
+        Paint::Plain(color) => (color, color),
+        Paint::Fade(from, to) => (from, to),
+        Paint::Levels(levels) => {
+            let color = levels.at(item.source().and_then(|s| s.value(data)));
+            (color, color)
+        }
+    };
     let front = faded(full, opacity);
     // A solid mix rather than see-through, so overlaps don't show.
-    let dim = |front: u8, back: u8| (f32::from(front) * 0.22 + f32::from(back) * 0.78) as u8;
-    let (f, b) = (full, theme.back);
-    let track = Color32::from_rgb(dim(f.r(), b.r()), dim(f.g(), b.g()), dim(f.b(), b.b()));
-    let track = faded(track, opacity);
+    let dim = |color| picture::mix(theme.back, color, 0.22);
 
     if let Some(text) = item.text(data, fahrenheit) {
         let font = font_of(painter, item, screen.width());
@@ -338,20 +429,18 @@ fn draw_item(
     match &item.kind {
         Kind::Ring(source) => {
             let used = source.fraction(data);
-            draw_arc(painter, center, width, 1.0, track);
+            draw_arc(painter, center, width, 1.0, [dim(full), dim(end)], opacity);
             if used > 0.0 {
-                draw_arc(painter, center, width, used, front);
+                draw_arc(painter, center, width, used, [full, end], opacity);
             }
         }
         Kind::Bar(source) => {
-            let round = Rounding::same(area.height() / 2.0);
-            painter.rect_filled(area, round, track);
+            draw_bar(painter, area, width, [dim(full), dim(end)], opacity);
             let used = source.fraction(data);
             if used > 0.0 {
                 // Never shorter than its rounded ends.
                 let length = area.height() + (width - area.height()) * used;
-                let filled = Rect::from_min_size(area.min, Vec2::new(length, area.height()));
-                painter.rect_filled(filled, round, front);
+                draw_bar(painter, area, length, [full, end], opacity);
             }
         }
         Kind::Ticks => {
@@ -379,22 +468,72 @@ fn draw_item(
     }
 }
 
-fn draw_arc(painter: &Painter, center: Pos2, width: f32, fraction: f32, color: Color32) {
+/// The left `length` of a bar. Colors are for the whole bar's two ends.
+fn draw_bar(painter: &Painter, bar: Rect, length: f32, [from, to]: [Color32; 2], opacity: f32) {
+    let round = Rounding::same(bar.height() / 2.0);
+    let part = Rect::from_min_size(bar.min, Vec2::new(length, bar.height()));
+    let texture = if from == to { None } else { picture::fade_texture(painter.ctx(), from, to) };
+    let Some(texture) = texture else {
+        painter.rect_filled(part, round, faded(from, opacity));
+        return;
+    };
+    let mut shape =
+        egui::epaint::RectShape::filled(part, round, faded(Color32::WHITE, opacity));
+    shape.fill_texture_id = texture;
+    shape.uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(length / bar.width(), 1.0));
+    painter.add(shape);
+}
+
+/// The first `fraction` of a ring. Colors are for the whole ring's two ends.
+fn draw_arc(
+    painter: &Painter,
+    center: Pos2,
+    width: f32,
+    fraction: f32,
+    [from, to]: [Color32; 2],
+    opacity: f32,
+) {
     let thick = width * RING_THICKNESS;
     let steps = (fraction * 90.0).ceil().max(1.0) as usize;
-    let points: Vec<Pos2> = (0..=steps)
-        .map(|i| {
-            let angle = RING_START + RING_SWEEP * fraction * i as f32 / steps as f32;
-            center + Vec2::angled(angle) * (width - thick) / 2.0
-        })
-        .collect();
+    let along = |i: usize| fraction * i as f32 / steps as f32;
+    let out = |i: usize| Vec2::angled(RING_START + RING_SWEEP * along(i));
+    let color = |i: usize| faded(picture::mix(from, to, along(i)), opacity);
+    let middle = (width - thick) / 2.0;
     // Round ends overlap the arc, which would show through a faded one.
-    if color.a() == 255 {
-        for end in [points[0], points[steps]] {
-            painter.circle_filled(end, thick / 2.0, color);
+    if opacity >= 100.0 {
+        for end in [0, steps] {
+            painter.circle_filled(center + out(end) * middle, thick / 2.0, color(end));
         }
     }
-    painter.add(Shape::line(points, Stroke::new(thick, color)));
+    if from == to {
+        let points = (0..=steps).map(|i| center + out(i) * middle).collect();
+        painter.add(Shape::line(points, Stroke::new(thick, color(0))));
+        return;
+    }
+    // egui's lines have one color, so this is a strip of its own. The outer
+    // pixel on each side fades out, as egui does to smooth its edges.
+    let smooth = 0.5 / painter.ctx().pixels_per_point();
+    let sides = [
+        (-thick / 2.0 - smooth, false),
+        (-thick / 2.0 + smooth, true),
+        (thick / 2.0 - smooth, true),
+        (thick / 2.0 + smooth, false),
+    ];
+    let mut mesh = Mesh::default();
+    for i in 0..=steps {
+        for (side, solid) in sides {
+            let color = if solid { color(i) } else { Color32::TRANSPARENT };
+            mesh.colored_vertex(center + out(i) * (middle + side), color);
+        }
+    }
+    for i in 0..steps as u32 {
+        for side in 0..3 {
+            let a = i * 4 + side;
+            mesh.add_triangle(a, a + 1, a + 4);
+            mesh.add_triangle(a + 1, a + 5, a + 4);
+        }
+    }
+    painter.add(Shape::mesh(mesh));
 }
 
 fn font_of(painter: &Painter, item: &Item, width: f32) -> FontId {
@@ -461,8 +600,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn colors_follow_the_value() {
+        let levels = Levels::default();
+        let at = |v| levels.colors.iter().position(|c| *c == levels.at(v)).unwrap();
+        assert_eq!([at(None), at(Some(0.0)), at(Some(59.9))], [0; 3]);
+        assert_eq!([at(Some(60.0)), at(Some(84.9)), at(Some(85.0))], [1, 1, 2]);
+    }
+
+    #[test]
     fn readings_show_dashes_when_missing() {
-        let data = Readings { cpu: Some(41.6), ram: None, cpu_temp_c: Some(50.0) };
+        let data = Readings { cpu: Some(41.6), ram: None, cpu_temp_c: Some(50.0), ..Default::default() };
         assert_eq!(Source::Cpu.text(&data, false), "42%");
         assert_eq!(Source::Ram.text(&data, false), "--%");
         assert_eq!(Source::CpuTemperature.text(&data, false), "50°C");

@@ -52,8 +52,8 @@ pub fn write_file(path: &Path, data: impl AsRef<[u8]>) -> std::io::Result<()> {
 /// name, because its position changes when themes are added or deleted.
 pub fn to_text(cfg: &AppConfig, themes: &[&ThemeEntry]) -> String {
     let mut out = format!(
-        "# DisplayPush settings\nbrightness = {}\nrotate = {}\nflip = {}\nfahrenheit = {}\nkeep_running = {}\nextra_delay_ms = {}\n",
-        cfg.brightness, cfg.rotate, cfg.flip, cfg.fahrenheit, cfg.keep_running, cfg.extra_delay_ms
+        "# DisplayPush settings\nbrightness = {}\nrotate = {}\nflip = {}\nfahrenheit = {}\nkeep_running = {}\nscreen_on = {}\nextra_delay_ms = {}\n",
+        cfg.brightness, cfg.rotate, cfg.flip, cfg.fahrenheit, cfg.keep_running, cfg.screen_on, cfg.extra_delay_ms
     );
     if let Some(t) = themes.get(cfg.theme_index) {
         let kind = if t.custom { "own_theme" } else { "built_in_theme" };
@@ -82,6 +82,7 @@ pub fn from_text(text: &str, themes: &[&ThemeEntry]) -> AppConfig {
             }
             "fahrenheit" => cfg.fahrenheit = value.parse().unwrap_or(cfg.fahrenheit),
             "keep_running" => cfg.keep_running = value.parse().unwrap_or(cfg.keep_running),
+            "screen_on" => cfg.screen_on = value.parse().unwrap_or(cfg.screen_on),
             "extra_delay_ms" => {
                 if let Ok(v @ 0..=5000) = value.parse() {
                     cfg.extra_delay_ms = v;
@@ -169,6 +170,7 @@ mod tests {
                 rotate: 270,
                 fahrenheit: true,
                 keep_running: false,
+                screen_on: true,
                 extra_delay_ms: 1500,
                 theme_index,
             };

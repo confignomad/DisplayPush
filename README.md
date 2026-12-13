@@ -1,192 +1,111 @@
-# DisplayPush
+# <img src="assets/icon-256.png" alt="" width="40"> DisplayPush
 
-Shows live PC stats on a small round USB screen, in themes you can design yourself.
+First draft: December 12, 2026
+
+Shows live PC stats on a small round USB screen, in themes you design yourself: CPU, memory and
+graphics card readings over your own colors, pictures or video.
+
+![DisplayPush home page with a theme showing CPU and GPU usage and temperatures](assets/home.png)
 
 Works with Turzx 2.1" round USB screens. Not affiliated with or endorsed by the maker.
 
-![DisplayPush home page](assets/home.png)
+Written in Rust with [egui](https://github.com/emilk/egui). Windows only. MIT licensed.
 
 ## What it does
 
-- Shows CPU usage, RAM usage, CPU temperature and a clock, updated about once a second
-- 30 built-in themes, plus a layout editor: add, drag, resize and layer text, readings, clocks,
-  rings, bars and images
-- Your own PNG or JPG picture behind the readings
-- Share themes as `.displaypush` files, with a preview before anything is imported
-- Sends only the parts of the picture that change
-- Sets the screen's brightness, and rotates or flips the picture
+**Readings**, updated about once a second:
+
+| | Usage | Memory | Temperature |
+|---|---|---|---|
+| **CPU** | Yes | RAM in use | Optional, see [CPU temperature](#cpu-temperature) |
+| **Graphics card** (NVIDIA, AMD or Intel) | Yes | Video memory in use | Yes, if the card shares it |
+
+There's also a clock and the date. Temperatures show in °C or °F. A reading that isn't available shows `--`,
+never a made-up or old number.
+
+**Themes**
+- 30 built-in themes to use as they are or customize
+- A drag-and-drop editor for text, readings, clocks, rings, bars, dial ticks and images, with undo
+- Any font installed in Windows, or your own font files
+- Colors that fade, or change as a reading rises, such as green to yellow to red
+- Your own picture, video (MP4, MOV) or GIF as the background
+- Themes to share as a single `.displaypush` file, with a preview before anything is imported
+
+**The screen**
+- Sends only the parts of the picture that change, so updates are quick
+- Plays video on the screen itself at about 30 pictures a second, with live readings on top
+- Brightness, rotation and flip
 - Reconnects by itself if the screen drops off
-- Shows `--` when a reading isn't available
+- Keeps running from the tray, and can start with Windows
+
+![The theme editor with a GPU ring selected](assets/editor.png)
+
+![The Themes page with custom and built-in themes](assets/themes.png)
 
 ## Requirements
 
-- Windows 10 or 11
-- A 480×480 round screen that shows up in Device Manager under **Ports (COM & LPT)** with
+- Windows 10 or 11, 64-bit
+- A 480×480 round screen that shows up in Windows Device Manager under **Ports (COM & LPT)** with
   hardware ID `USB\VID_1D6B&PID_0121` (awake) or `USB\VID_1A86&PID_CA21` (asleep)
-- [Rust](https://rustup.rs), to build it
+- [Rust](https://rustup.rs), to build it. There's no ready-made download yet
 
 ## Build and run
 
-1. Close any other program that uses the screen. Only one can hold the COM port.
-2. Build and start the app from this folder:
+1. Close any other program that uses the screen. Only one can use it at a time.
+2. Download the source and start the app:
    ```powershell
+   git clone https://github.com/confignomad/DisplayPush.git
+   cd DisplayPush
    cargo run --release
    ```
-3. On **Home**, click **Start**. The theme appears on the screen within a few seconds.
+3. On **Home**, click **Show on screen**. The theme appears within a few seconds, and the screen
+   turns on by itself the next time you open DisplayPush.
 
-| Button | What it does |
-|---|---|
-| Start | Keeps the screen updated |
-| Upload | Sends the theme once and leaves it there |
-| Pause | Freezes the picture |
-| Stop | Blanks the screen and releases the COM port |
+The [user guide](docs/user-guide.md) covers the rest: designing themes, video backgrounds, sharing,
+starting with Windows and testing the screen.
 
-DisplayPush remembers your settings and the chosen theme. They're saved with your own themes in
-`%APPDATA%\DisplayPush` (`settings.txt`, `themes.json` and the `images` folder). To start fresh, close the app and
-delete that folder.
+## CPU temperature
 
-## Keep the screen running
+Windows doesn't share the CPU's temperature with apps. Reading it takes a driver, so it's the one
+reading that needs something extra. Everything else works without it.
 
-Closing the window doesn't stop the screen. DisplayPush moves to the tray by the clock and keeps
-sending live readings.
+| | PawnIO | HWiNFO |
+|---|---|---|
+| Processors | AMD Ryzen | AMD and Intel |
+| Has to stay open | Nothing | HWiNFO |
+| What you install | The PawnIO driver, and a small DisplayPush service | HWiNFO |
+| Set up | **Settings** > **Set up**, once | A few steps in HWiNFO |
 
-- **Open the window again:** click the DisplayPush icon in the tray, or start DisplayPush again.
-  Windows may keep the icon behind the **^** arrow; drag it next to the clock to always see it.
-- **Quit:** right-click the icon and pick **Quit**. The screen goes black, so it can't show old
-  readings as if they were live.
-- **Quit when the window closes instead:** open **Settings** and click **Quit** under **When I
-  close the window**.
+The steps for both are in the app and in the [user guide](docs/user-guide.md#cpu-temperature-optional).
 
-Quit DisplayPush before you build it again. Windows can't replace the program while it's running.
+### Why PawnIO, and not just HWiNFO
 
-## Design your own theme
+DisplayPush started with HWiNFO, and still supports it. HWiNFO is excellent and covers far more
+hardware, but it has to stay open all the time just to show one number. Its library, which could be built
+into an app, needs a license from its maker, so it can't go into an MIT project. The free version of
+HWiNFO is also for non-commercial use only.
 
-1. Open **Theme Editor** for a new theme. To change one of yours, click **Edit** on it in
-   **Theme Shop**. To start from a built-in theme, click **Copy**.
-2. Click **+ Add item** and pick text, a reading, the time or date, a ring, a bar, dial ticks or an
-   image. **Clear all** starts from an empty screen.
-3. Click an item in the preview or the list to select it. Drag it to move it, and pull its corner
-   to resize it. Near the middle it snaps into place; untick **Snap to center** to turn that off.
-4. Use the controls to change what the item shows, its exact position, size and opacity.
-   **Bring up** and **Send down** change which item is on top.
-5. Click **Save**. The theme is selected; click **Start** on **Home** to show it.
+[PawnIO](https://pawnio.eu/) is an open-source, signed driver made for this job. With it, nothing has to
+stay open, and we didn't have to write a driver of our own, where one bug can crash a PC.
 
-| Keys | What they do |
-|---|---|
-| Arrow keys | Move the selected item one pixel |
-| Delete | Delete it |
-| Ctrl+D | Duplicate it |
-| Ctrl+Z, Ctrl+Y | Undo, redo |
+**What it means for your PC:**
+- **The driver isn't included.** You install PawnIO from its own site, and only if you want this reading.
+  DisplayPush includes just the small signed module that PawnIO needs for AMD processors.
+- **PawnIO only accepts administrators,** so a small Windows service reads the temperature. It runs with
+  system rights, reads one sensor, shares one number, and takes no input from other programs.
+- **DisplayPush itself runs without administrator rights.** Windows asks for permission once, to
+  add the service, and again if you remove it.
 
-Parts of an item outside the circle don't show on the screen.
-
-### Fonts, color and alignment
-
-- **Font:** pick one from the list. Barlow, Bebas Neue, Chakra Petch, DSEG7 Classic, IBM Plex Mono,
-  Rajdhani and Share Tech Mono come with the app. DSEG7 looks like a digital clock and is best for
-  numbers.
-- **Your own font:** choose **Add font files…** and pick `.ttf` or `.otf` files (up to 30 MB each). For a font with a **Bold** switch, pick its regular and bold files together. Windows
-  keeps its fonts in `C:\Windows\Fonts`.
-- **Color:** each item can have its own. **Theme color** makes it follow the theme again.
-- **Align:** what stays put when the text gets longer. With **Left**, `5%` and `100%` start at the
-  same spot.
-
-DisplayPush copies added fonts to `%APPDATA%\DisplayPush\fonts`. To remove one, quit the app and
-delete its file there. Exported themes hold only a font's name, because most font licenses don't
-allow sharing the file. On a PC without that font, the standard one is used until it's added.
-
-### Background picture
-
-1. In the editor, open the **Background** tab.
-2. Click **Choose picture…** and pick a PNG or JPG (up to 100 MB and 120 megapixels), or drop one
-   on the window.
-3. Drag the picture in the preview to move it. Use **Zoom**, **Rotate** and **Darken** to fit it.
-   Darken makes the readings easier to see. **Reset** undoes all the placing.
-
-DisplayPush keeps its own copy, at most 2048 pixels on the longer side, so you can move or delete
-the original. The copy leaves out the photo's location and camera details. See-through parts of a
-PNG show the theme's background color.
-
-## Share a theme
-
-- **Export:** in **Theme Shop**, click **Export** on any theme and choose where to save it. The
-  `.displaypush` file holds the theme and its pictures.
-- **Import:** click **Import…** in **Theme Shop**, or drop a `.displaypush` file on the window.
-  You see a preview first. If you already have a theme with that name, you choose whether to keep
-  both or replace yours.
-
-A file that is damaged, too big or unsafe is refused, and the app says why. The format is described
-in [docs/panel-format.md](docs/panel-format.md).
-
-Themes saved by earlier versions are converted once, the first time a newer version starts. The old
-list stays next to the new one, with `.backup` on its name.
-
-## CPU temperature (optional, needs HWiNFO)
-
-DisplayPush works without HWiNFO. Only the CPU temperature needs it, and shows `--` without it.
-
-To turn the temperature on:
-
-1. Install [HWiNFO 64](https://www.hwinfo.com/download/) and start it with **Sensors-only** ticked.
-2. Open the sensor settings and go to the **HWiNFO Gadget** tab.
-3. Tick **Enable reporting to Gadget**.
-4. Select the CPU temperature: **CPU (Tctl/Tdie)** on AMD, **CPU Package** on Intel.
-5. Tick **Report value in Gadget** for that one entry, then click **OK**.
-
-Keep HWiNFO running; you can minimize it. About 15 seconds after it closes, the temperature goes
-back to `--`, so you never see an old reading. For °F, click **°F** in **Settings**, or
-on a temperature item in the Theme Editor. It applies to all themes.
-
-### Why DisplayPush doesn't read the temperature itself
-
-Windows has no dependable CPU temperature for apps to read. Getting it from the processor takes a
-low-level driver and administrator rights, and we chose not to write one:
-
-- **Safety:** a bug in a driver can crash the whole PC or open a security hole. That's too much
-  risk for one number.
-- **Fewer permissions:** DisplayPush runs as a normal app, without administrator rights.
-- **Fewer false alarms:** hardware drivers like this can set off antivirus warnings.
-- **It's already been done well:** HWiNFO supports a wide range of processors and is kept up to
-  date.
-
-HWiNFO is a separate program with its own license. It isn't included with DisplayPush, and the two
-projects aren't affiliated. The free version is for non-commercial use only; see
-[HWiNFO's site](https://www.hwinfo.com/licenses/) for commercial use.
-
-## Check the screen from a terminal
-
-Run these from this folder:
-
-| Command | What to expect |
-|---|---|
-| `cargo run --release -- --probe` | `RESULT: OK` with the COM port. The picture doesn't change. |
-| `cargo run --release -- --test-red` | The whole screen turns red. |
-| `cargo run --release -- --test-pattern` | Red and green on top, blue and yellow below, white bar from the center to the top. |
-| `cargo run --release -- --test-image "C:\path\to\photo.jpg"` | Your PNG or JPG fills the screen, cropped to a centered square. |
-| `cargo run --release -- --speed-test` | Prints update speeds for about a minute, then shows five colored squares. Results: [docs/speed-test.md](docs/speed-test.md). |
-
-To run the full cycle on a connected screen (about 20 seconds):
-```powershell
-cargo test --release drives -- --ignored --nocapture
-```
-
-To check live readings over a picture (90 seconds):
-```powershell
-cargo test --release photo -- --ignored --nocapture
-```
-
-To check that it stays connected while idle (10 minutes):
-```powershell
-cargo test --release idle -- --ignored --nocapture
-```
+DisplayPush isn't affiliated with HWiNFO or PawnIO.
 
 ## Known limits
 
-- The screen doesn't start by itself: click **Start** each time you open the app.
-- Waking a sleeping screen is built in but hasn't been tested much.
+- One video per theme, as the background, up to 15 seconds and without sound.
+- The PawnIO method is for AMD Ryzen. On Intel, use HWiNFO.
+- With more than one graphics card, it shows the one with the most memory.
+- The `.exe` isn't code-signed, so Windows may warn about an unknown publisher.
 
-Ideas for later: start with Windows, rotate through themes, burn-in
-protection, GPU readings, weather.
+Ideas for later: rotate through themes, burn-in protection, weather.
 
 ## Credits
 
@@ -195,17 +114,13 @@ protection, GPU readings, weather.
 - The screen's command bytes come from
   [usausa/turing-smart-screen](https://github.com/usausa/turing-smart-screen)
   (MIT, © 2021 machi_pon)
-
-## Font licenses
-
-The included fonts use the SIL Open Font License 1.1, not MIT. Their licenses and sources are in
-[`assets/fonts`](assets/fonts/README.md), and on the **About** page in the app.
+- The AMD temperature module comes from
+  [PawnIO.Modules](https://github.com/namazso/PawnIO.Modules) by namazso (LGPL-2.1)
 
 ## License
 
 [MIT](LICENSE) — free to use, modify and distribute, with attribution and no
 warranty.
 
-The libraries DisplayPush uses keep their own licenses. Two to know about: `serialport` is
-MPL-2.0, and the fonts that come with `egui` are under the Ubuntu Font License (Ubuntu),
-the SIL Open Font License (Noto Emoji) and MIT-style licenses (Hack, emoji-icon-font).
+The module in [assets/pawnio](assets/pawnio) is under the LGPL-2.1, and the libraries DisplayPush uses keep their
+own licenses. They're all in [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt).

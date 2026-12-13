@@ -4,7 +4,7 @@
 (images, animation, video, live PC stats) and showing them on a 480×480 round USB screen.
 
 **How we work:** one milestone at a time. A milestone is finished only when it passes on the
-real screen and Ron says OK. After each one, update this file with its status, the test results
+real screen, is easy to use without instructions, and Ron says OK. After each one, update this file with its status, the test results
 and Ron's decisions. New ideas go under "Later" instead of being built straight away.
 
 **Name:** DisplayPush, chosen by Ron on December 12, 2026 (first called DisplayDeck). Checked
@@ -17,14 +17,14 @@ by that name. The USPTO trademark database hasn't been searched; do that before 
 - [x] Original app's name, values, fonts and theme files removed
 - [x] Settings and themes are saved (automated tests pass)
 - [x] Settings and themes survive a restart, checked by hand
-- [ ] A real CPU temperature from HWiNFO
-- [ ] The picture returns after the PC sleeps and wakes
+- [x] A real CPU temperature
+- [x] The picture returns after the PC sleeps and wakes (Ron, December 12, 2026)
 - [x] Name chosen, and the app renamed
 - [x] The screen sits idle for 10 minutes without a false disconnect
 
 **Done when:** every box above is ticked.
 
-## M1: Speed test (measured, one question left for M5)
+## M1: Speed test (done)
 
 Results and recommendation: [docs/speed-test.md](docs/speed-test.md). In short: full pictures run at
 3 a second, 240×240 areas at 14 and 160×160 areas at 31.
@@ -39,7 +39,8 @@ Ron's decisions, December 12, 2026:
 Still to check:
 
 - [x] Partial updates land in the right place with the right colors (Ron checked the five squares)
-- [ ] Whether the screen's original software can put a video on this screen
+- [x] The screen plays video from its own storage, about 30 pictures a second, with live
+      readings on top (tested on the real screen, December 12, 2026)
 
 Find out what the screen can do before building on it.
 
@@ -83,7 +84,7 @@ Part 2, panel files ([format](docs/panel-format.md)):
 - A theme can be exported, deleted and imported again, and comes back the same.
 - A damaged, unsupported or huge file gives a clear message and doesn't crash the app.
 
-## M3: Layout editor (part 1 built, waiting for Ron's test)
+## M3: Layout editor (all parts built, waiting for Ron's last tests)
 
 Part 1, move and resize:
 
@@ -107,10 +108,28 @@ Part 2, style each item (done):
 - [x] Font per item, with the user's own TTF and OTF files
 - [x] Bold where the font has it, a color per item, and alignment
 - [x] Exported themes hold only the font's name
-- [x] Seven built-in fonts (SIL Open Font License), picked by Ron on December 12, 2026
+- [x] Fonts installed in Windows, used in place. The seven built-in fonts were removed by Ron on
+      December 12, 2026
 - [x] Ron confirmed the fonts look right on the screen
 
-Part 3, gradients, palettes and colors that follow a value: not started.
+Part 3, gradients, palettes and value colors (done):
+
+- [x] Backgrounds, rings and bars can fade between two colors
+- [x] Colors that follow a value, with limits the user sets
+- [x] Eight palettes that recolor a whole theme
+- [x] Typed color codes, and fonts installed in Windows
+- [x] Ron confirmed it
+
+Easier to use (asked for by Ron on December 12, 2026; done):
+
+- [x] A color box on every item
+- [x] Asks before unsaved theme changes are lost, also when quitting
+- [x] One main button, **Show on screen**, and the screen turns on by itself next time
+- [x] Theme Editor opens the current theme, with an **Edit** button on Home
+- [x] Themes page (was Theme Shop) marks the theme in use
+- [x] Temperature setup steps inside the app
+- [x] Device Manager moved into Settings, as **Connected screen**
+- [x] Ron confirmed it
 
 
 - Items: text, clock and date, CPU %, RAM, CPU temperature, ring gauge, bar and image.
@@ -118,7 +137,7 @@ Part 3, gradients, palettes and colors that follow a value: not started.
 - Add, drag, resize, layer, duplicate and delete items on a round canvas
 - Snap to center, undo and redo
 - Color picker with hex entry and opacity
-- Bundled fonts (OFL or similar), Windows fonts, and your own TTF/OTF files
+- Windows fonts and your own TTF/OTF files
 - Font size, weight, color and alignment for each item
 - Once the basics work: gradients, palettes, and colors that follow a value
   (such as red when the CPU is hot)
@@ -126,7 +145,14 @@ Part 3, gradients, palettes and colors that follow a value: not started.
 **Done when:** a panel can be built from a blank canvas without editing a file, and the screen
 matches the preview.
 
-## M4: GIF
+## M4: GIF (built, waiting for Ron's test)
+
+A GIF becomes a short video, so it plays from the screen's own storage like M5.
+
+- [x] Keeps its timing (automated test)
+- [x] Loops for 10 minutes on the real screen without stopping (December 12, 2026)
+- [ ] Ron tries one of his own
+
 
 - Original timing and looping, at the rate agreed in M1
 - Works as a background, with live stats on top
@@ -134,20 +160,48 @@ matches the preview.
 **Done when:** a GIF loops for 10 minutes with correct timing, or skips frames evenly at the
 agreed rate, without freezing or disconnecting.
 
-## M5: MP4 video
+## M5: MP4 video (done, December 12, 2026)
+
+- [x] Choose a file, pick the part that loops, place it and save (automated tests pass)
+- [x] Plays on the real screen with live readings on top; a 15-second clip is stored once
+- [x] Still works after switching themes, Stop and restarting the app
+- [x] Damaged and unsupported files give a clear message
+- [x] Exported themes include the video
+- [x] Ron confirmed the test clip looked right
+- [x] Ron added one of his own videos, and it works well (December 12, 2026)
+- [x] Memory stays level while the preview plays
+
 
 - H.264, decoded with Windows Media Foundation. No audio, no bundled FFmpeg.
 - Trim and loop, with live stats on top
-- No live full-screen playback (decided in M1). Wait for the stored-video answer, then ask Ron
-  before building anything.
+- No live full-screen playback (decided in M1). The video is stored on the screen, which plays it
+  by itself. There's room for about 1.1 MB, so it's for short loops.
 
 **Done when:** an H.264 MP4 can be trimmed and looped at the rate agreed in M1, and a damaged or
 unsupported file gives a clear message.
 
+## Graphics card readings (asked for by Ron on December 12, 2026)
+
+- [x] GPU usage, memory and temperature from Windows, without HWiNFO or administrator rights
+- [x] They match NVIDIA's own tool on Ron's PC
+- [x] The temperature steps say what's missing when HWiNFO is open but not sharing
+- [ ] Ron adds one to a theme and sees it on the screen
+
+## CPU temperature without HWiNFO (asked for by Ron on December 12, 2026)
+
+- [x] PawnIO reads the temperature on Ron's PC (separate test)
+- [x] Background service, with Set up and Remove buttons. HWiNFO still works instead
+- [x] Ron set it up, and the temperature shows with HWiNFO closed (December 12, 2026)
+- [ ] It comes back after a restart, and after sleep
+- [ ] Remove takes it all away
+
 ## M6: Version 1.0 (no new features)
 
-- Installer and start with Windows
-- User guide
+- [x] Start with Windows, quietly in the tray (December 12, 2026; tested by starting it the way
+      Windows does)
+- [ ] Ron turns it on and restarts the PC
+- Installer
+- [x] User guide ([docs/user-guide.md](docs/user-guide.md)) and third-party notices
 - 24-hour run
 - Recovers from sleep and unplugging
 - Bug fixes
@@ -169,4 +223,5 @@ theme files from other apps.
 - MIT license. Check each new dependency's license at its source. No GPL or AGPL, and no code
   copied from GPL projects.
 - Never show made-up readings. Show `--` when a value isn't available.
+- Easy to find and use, not only working: go through each new screen as a first-time user would.
 - Keep the window responsive: decode media and talk to USB in the background.

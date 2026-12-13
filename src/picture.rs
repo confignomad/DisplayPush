@@ -10,6 +10,9 @@ use egui::{Color32, ColorImage, TextureHandle, TextureId, TextureOptions, Vec2};
 use image::imageops::FilterType;
 use image::{DynamicImage, RgbaImage};
 
+use rayon::prelude::*;
+
+use crate::clip::{self, Clip};
 use crate::serial::{HEIGHT, WIDTH};
 use crate::{settings, ThemeEntry};
 
@@ -28,6 +31,8 @@ const KEEP_FRAMES: u64 = 120;
 #[derive(Clone, PartialEq)]
 pub struct BackImage {
     pub picture: Arc<Picture>,
+    /// Plays in place of the picture, which is a still from it.
+    pub clip: Option<Arc<Clip>>,
     /// 1 fills the screen with the picture's shorter side.
     pub zoom: f32,
     /// Distance from the center, in screen widths.
@@ -41,7 +46,7 @@ pub struct BackImage {
 
 impl BackImage {
     pub fn new(picture: Arc<Picture>) -> Self {
-        Self { picture, zoom: 1.0, x: 0.0, y: 0.0, rotate: 0.0, darken: 0 }
+        Self { picture, clip: None, zoom: 1.0, x: 0.0, y: 0.0, rotate: 0.0, darken: 0 }
     }
 }
 
@@ -81,7 +86,7 @@ impl Picture {
         Self::from_bytes(kept_name(&bytes, kind), bytes)
     }
 
-    fn copy_of(img: DynamicImage) -> Result<Self, String> {
+    pub fn copy_of(img: DynamicImage) -> Result<Self, String> {
         let img = if img.width().max(img.height()) > MAX_SIDE {
             img.resize(MAX_SIDE, MAX_SIDE, FilterType::CatmullRom)
         } else {
@@ -127,6 +132,11 @@ impl Picture {
             .unwrap_or_else(|| Self { file: file.into(), bytes: Vec::new(), levels: Vec::new() })
     }
 
+    /// Stands in where there's no picture yet.
+    pub fn none() -> Self {
+        Self { file: String::new(), bytes: Vec::new(), levels: Vec::new() }
+    }
+
     pub fn bytes(&self) -> &[u8] {
         &self.bytes
     }
@@ -163,25 +173,25 @@ pub fn folder_for(themes_file: &Path) -> PathBuf {
     themes_file.with_file_name("images")
 }
 
-fn kept_name(bytes: &[u8], kind: &str) -> String {
+pub fn kept_name(bytes: &[u8], kind: &str) -> String {
     let mut hash = std::hash::DefaultHasher::new();
     bytes.hash(&mut hash);
     format!("{:016x}.{kind}", hash.finish())
 }
 
-/// Only names this app makes: 16 hex digits and `.png` or `.jpg`. Keeps an
+/// Only names this app makes: 16 hex digits and a known ending. Keeps an
 /// edited themes file from pointing at anything outside the folder.
-fn is_kept_name(file: &str) -> bool {
+pub fn is_kept_name(file: &str) -> bool {
     file.split_once('.').is_some_and(|(name, kind)| {
         name.len() == 16
             && name.bytes().all(|b| b.is_ascii_hexdigit())
-            && matches!(kind, "png" | "jpg")
+            && matches!(kind, "png" | "jpg" | "mp4")
     })
 }
 
 /// Deletes a kept copy once no theme uses it.
 pub fn remove_if_unused(folder: &Path, file: &str, themes: &[ThemeEntry]) -> std::io::Result<()> {
-    let used = themes.iter().flat_map(ThemeEntry::pictures).any(|p| p.file == file);
+    let used = themes.iter().flat_map(ThemeEntry::files).any(|f| f == file);
     let path = folder.join(file);
     if used || !is_kept_name(file) || !path.is_file() {
         return Ok(());
@@ -271,16 +281,60 @@ fn exif_orientation(bytes: &[u8]) -> Option<u16> {
         .and_then(|entry| u16_at(entry + 8))
 }
 
-/// The picture as it sits on the screen, over the background color.
-fn place(image: &BackImage, back: Color32) -> ColorImage {
+/// A background that changes from the theme's color to another one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Fade {
+    pub to: Color32,
+    /// From the center out, rather than from top to bottom.
+    pub outward: bool,
+}
+
+/// `a` at 0, `b` at 1.
+pub fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
+    let part = |a: u8, b: u8| (f32::from(a) + (f32::from(b) - f32::from(a)) * t).round() as u8;
+    Color32::from_rgb(part(a.r(), b.r()), part(a.g(), b.g()), part(a.b(), b.b()))
+}
+
+/// What's behind the picture.
+pub fn backdrop(back: Color32, fade: Option<Fade>) -> ColorImage {
     let mut out = ColorImage::new([WIDTH, HEIGHT], back);
-    let Some(full) = image.picture.levels.first() else { return out };
+    let Some(fade) = fade else { return out };
+    for (i, pixel) in out.pixels.iter_mut().enumerate() {
+        let along = |at: usize, size: usize| (at as f32 + 0.5) / size as f32;
+        let (x, y) = (along(i % WIDTH, WIDTH), along(i / WIDTH, HEIGHT));
+        let t = if fade.outward { (x - 0.5).hypot(y - 0.5) * 2.0 } else { y };
+        *pixel = mix(back, fade.to, t.min(1.0));
+    }
+    out
+}
+
+/// A picture as it sits on the screen, over the backdrop in `out`. `levels`
+/// is the full size, then each half the size of the one before.
+pub fn place(levels: &[RgbaImage], image: &BackImage, out: ColorImage) -> ColorImage {
+    let quarters = [(0.25, 0.25), (0.75, 0.25), (0.25, 0.75), (0.75, 0.75)];
+    place_with(&quarters, levels, image, out)
+}
+
+/// Four times less work than `place`, with slightly rougher edges. For moving
+/// previews.
+pub fn place_quickly(frame: &RgbaImage, image: &BackImage, out: ColorImage) -> ColorImage {
+    place_with(&[(0.5, 0.5)], std::slice::from_ref(frame), image, out)
+}
+
+/// `points` are the spots inside each screen pixel to look at.
+fn place_with(
+    points: &[(f32, f32)],
+    levels: &[RgbaImage],
+    image: &BackImage,
+    mut out: ColorImage,
+) -> ColorImage {
+    let Some(full) = levels.first() else { return out };
     let (fw, fh) = (full.width() as f32, full.height() as f32);
     // Picture pixels per screen pixel. Start from the copy closest in size, so
     // shrinking doesn't leave jagged edges.
     let step = fw.min(fh) / WIDTH as f32 / image.zoom;
-    let pick = (step.max(1.0).log2() as usize).min(image.picture.levels.len() - 1);
-    let level = &image.picture.levels[pick];
+    let pick = (step.max(1.0).log2() as usize).min(levels.len() - 1);
+    let level = &levels[pick];
     let (lw, lh) = (level.width() as f32, level.height() as f32);
     let (sin, cos) = image.rotate.to_radians().sin_cos();
     let middle = (
@@ -288,24 +342,33 @@ fn place(image: &BackImage, back: Color32) -> ColorImage {
         HEIGHT as f32 * (0.5 + image.y),
     );
     let light = 1.0 - f32::from(image.darken.min(MAX_DARKEN)) / 100.0;
-    let back = [back.r(), back.g(), back.b()].map(f32::from);
-    for (i, pixel) in out.pixels.iter_mut().enumerate() {
+    let draw = |i: usize, pixel: &mut Color32| {
         let (px, py) = ((i % WIDTH) as f32, (i / WIDTH) as f32);
         let mut sum = [0.0f32; 4];
-        for (ox, oy) in [(0.25, 0.25), (0.75, 0.25), (0.25, 0.75), (0.75, 0.75)] {
+        for (ox, oy) in points {
             let (dx, dy) = (px + ox - middle.0, py + oy - middle.1);
             let u = (dx * cos + dy * sin) * step / fw + 0.5;
             let v = (dy * cos - dx * sin) * step / fh + 0.5;
             if (0.0..=1.0).contains(&u) && (0.0..=1.0).contains(&v) {
                 for (s, c) in sum.iter_mut().zip(sample(level, u * lw - 0.5, v * lh - 0.5)) {
-                    *s += c / 4.0;
+                    *s += c / points.len() as f32;
                 }
             }
         }
         let show = 1.0 - sum[3] / 255.0;
+        let back = [pixel.r(), pixel.g(), pixel.b()].map(f32::from);
         let [r, g, b] = [0, 1, 2].map(|c| ((sum[c] + back[c] * show) * light).round() as u8);
         *pixel = Color32::from_rgb(r, g, b);
-    }
+    };
+    // Video does this many times a second, so share the work. Rayon reuses its
+    // threads. New ones for every frame leaked memory: Windows' video parts
+    // keep a little for each thread that ever started.
+    let rows = HEIGHT / 16 * WIDTH;
+    out.pixels.par_chunks_mut(rows).enumerate().for_each(|(n, part)| {
+        for (i, pixel) in part.iter_mut().enumerate() {
+            draw(n * rows + i, pixel);
+        }
+    });
     out
 }
 
@@ -324,28 +387,54 @@ fn sample(img: &RgbaImage, x: f32, y: f32) -> [f32; 4] {
     })
 }
 
-type Key = (String, [u32; 4], u8, Color32);
+type Key = (String, [u32; 4], u8, Color32, Option<Fade>);
 type Cache = Arc<Mutex<HashMap<Key, (TextureHandle, u64)>>>;
 
-/// The theme's placed picture, ready to draw.
+/// The theme's picture or fading background, ready to draw. None if it's just
+/// one color.
 pub fn texture(ctx: &egui::Context, theme: &ThemeEntry) -> Option<TextureId> {
-    let image = theme.image.as_ref().filter(|i| !i.picture.is_missing())?;
-    let key = (
-        image.picture.file.clone(),
-        [image.zoom, image.x, image.y, image.rotate].map(f32::to_bits),
-        image.darken,
-        theme.back,
-    );
-    cached(ctx, key, || Some(place(image, theme.back)))
+    if let Some(moving) = clip::playing(ctx, theme) {
+        return Some(moving);
+    }
+    let image = theme.image.as_ref().filter(|i| !i.picture.is_missing());
+    if image.is_none() && theme.fade.is_none() {
+        return None;
+    }
+    let (file, placed, darken) = match image {
+        Some(i) => {
+            (i.picture.file.clone(), [i.zoom, i.x, i.y, i.rotate].map(f32::to_bits), i.darken)
+        }
+        None => (String::new(), [0; 4], 0),
+    };
+    cached(ctx, (file, placed, darken, theme.back, theme.fade), || {
+        let under = backdrop(theme.back, theme.fade);
+        Some(match image {
+            Some(image) => place(&image.picture.levels, image, under),
+            None => under,
+        })
+    })
 }
+
+/// One row of pixels from `from` on the left to `to` on the right.
+pub fn fade_texture(ctx: &egui::Context, from: Color32, to: Color32) -> Option<TextureId> {
+    const WIDE: usize = 256;
+    let key = (String::new(), NOT_A_BACKGROUND, 0, from, Some(Fade { to, outward: false }));
+    cached(ctx, key, || {
+        let pixels = (0..WIDE).map(|x| mix(from, to, x as f32 / (WIDE - 1) as f32)).collect();
+        Some(ColorImage { size: [WIDE, 1], pixels })
+    })
+}
+
+/// No background has this last number, which would be its rotation.
+const NOT_A_BACKGROUND: [u32; 4] = [0, 0, 0, u32::MAX];
 
 /// A picture used as an item. `share` is its size in screen widths.
 pub fn item_texture(ctx: &egui::Context, picture: &Picture, share: Vec2) -> Option<TextureId> {
     // Drawn at the real screen's size. Very tall or wide ones are stretched.
     let pixels = |v: f32| (v * WIDTH as f32).round().clamp(1.0, 1024.0) as u32;
     let (w, h) = (pixels(share.x), pixels(share.y));
-    // No background has this last number, which would be its rotation.
-    let key = (picture.file.clone(), [w, h, 0, u32::MAX], 0, Color32::TRANSPARENT);
+    let size = [w, h, 0, NOT_A_BACKGROUND[3]];
+    let key = (picture.file.clone(), size, 0, Color32::TRANSPARENT, None);
     cached(ctx, key, || picture.sized(w, h))
 }
 
@@ -404,30 +493,41 @@ mod tests {
     fn zoom_position_and_turning_place_the_picture() {
         let dir = temp("place");
         let mut image = BackImage::new(Arc::new(Picture::import(&halves(&dir, 800, 400)).unwrap()));
-        let out = place(&image, BACK);
+        let out = place(&image.picture.levels, &image, backdrop(BACK, None));
         assert!(is_red(out[(100, 240)]) && is_blue(out[(380, 240)]));
         assert!(is_red(out[(0, 0)]) && is_blue(out[(479, 479)]), "fills the corners");
 
         image.rotate = 90.0; // clockwise: the left half is now on top
-        let out = place(&image, BACK);
+        let out = place(&image.picture.levels, &image, backdrop(BACK, None));
         assert!(is_red(out[(240, 100)]) && is_blue(out[(240, 380)]));
 
         image.rotate = 0.0;
         image.x = 0.25; // moved right, so the middle line sits at 360
-        let out = place(&image, BACK);
+        let out = place(&image.picture.levels, &image, backdrop(BACK, None));
         assert!(is_red(out[(340, 240)]) && is_blue(out[(380, 240)]));
 
         image.x = 0.0;
         image.zoom = 0.5; // 480x240 in the middle
-        let out = place(&image, BACK);
+        let out = place(&image.picture.levels, &image, backdrop(BACK, None));
         assert_eq!(out[(240, 60)], BACK);
         assert!(is_red(out[(10, 240)]));
 
         image.zoom = 1.0;
         image.darken = 50;
-        let red = place(&image, BACK)[(100, 240)].r();
+        let red = place(&image.picture.levels, &image, backdrop(BACK, None))[(100, 240)].r();
         assert!((120..=130).contains(&red), "{red}");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn backgrounds_fade_down_or_outward() {
+        let to = Color32::from_rgb(210, 20, 30);
+        let down = backdrop(BACK, Some(Fade { to, outward: false }));
+        assert_eq!((down[(5, 0)], down[(470, 479)]), (BACK, to));
+        assert!(down[(5, 240)].r().abs_diff(110) < 2);
+        let out = backdrop(BACK, Some(Fade { to, outward: true }));
+        assert!(out[(240, 240)].r() < 13 && out[(0, 0)] == to);
+        assert!(out[(360, 240)].r().abs_diff(110) < 2);
     }
 
     #[test]
@@ -437,7 +537,8 @@ mod tests {
         RgbaImage::from_pixel(50, 50, image::Rgba([255, 255, 255, 0])).save(&path).unwrap();
         let picture = Picture::import(&path).unwrap();
         assert!(picture.file.ends_with(".png"));
-        assert_eq!(place(&BackImage::new(Arc::new(picture)), BACK)[(240, 240)], BACK);
+        let image = BackImage::new(Arc::new(picture));
+        assert_eq!(place(&image.picture.levels, &image, backdrop(BACK, None))[(240, 240)], BACK);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

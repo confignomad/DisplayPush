@@ -200,6 +200,7 @@ unsupported file gives a clear message.
 - [x] Start with Windows, quietly in the tray (December 12, 2026; tested by starting it the way
       Windows does)
 - [ ] Ron turns it on and restarts the PC
+- [x] GitHub builds and tests the .exe, and makes a Release from a version tag
 - Installer
 - [x] User guide ([docs/user-guide.md](docs/user-guide.md)) and third-party notices
 - 24-hour run

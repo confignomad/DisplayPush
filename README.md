@@ -47,12 +47,21 @@ never a made-up or old number.
 - Windows 10 or 11, 64-bit
 - A 480×480 round screen that shows up in Windows Device Manager under **Ports (COM & LPT)** with
   hardware ID `USB\VID_1D6B&PID_0121` (awake) or `USB\VID_1A86&PID_CA21` (asleep)
-- [Rust](https://rustup.rs), to build it. There's no ready-made download yet
+- On Windows N editions, Microsoft's free **Media Feature Pack** (Settings > Optional features)
 
-## Build and run
+## Download
+
+There's no release yet. Until then, GitHub builds and tests every change: open the newest green run
+under [Actions](https://github.com/confignomad/DisplayPush/actions/workflows/build.yml) and download
+**DisplayPush-windows** at the bottom (you need to be signed in to GitHub). Unzip it and start
+`DisplayPush.exe`. There's nothing to install.
+
+## Build it yourself
+
+You need [Rust](https://rustup.rs).
 
 1. Close any other program that uses the screen. Only one can use it at a time.
-2. Download the source and start the app:
+2. Download the source, build it and start the app:
    ```powershell
    git clone https://github.com/confignomad/DisplayPush.git
    cd DisplayPush
@@ -103,7 +112,8 @@ DisplayPush isn't affiliated with HWiNFO or PawnIO.
 - One video per theme, as the background, up to 15 seconds and without sound.
 - The PawnIO method is for AMD Ryzen. On Intel, use HWiNFO.
 - With more than one graphics card, it shows the one with the most memory.
-- The `.exe` isn't code-signed, so Windows may warn about an unknown publisher.
+- The `.exe` isn't code-signed, so Windows may warn about an unknown publisher. Every build
+  is made by GitHub from the source here, and its run is under Actions.
 
 Ideas for later: rotate through themes, burn-in protection, weather.
 

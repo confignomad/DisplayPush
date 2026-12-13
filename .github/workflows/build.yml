@@ -1,0 +1,109 @@
+# Builds and tests DisplayPush on GitHub's machines, so people can download a
+# ready-made program.
+#
+#   - Every change to the code on main is built and tested. The .exe is at the
+#     bottom of the run page, under Artifacts. Actions > Build > Run workflow
+#     does the same by hand.
+#   - Pushing a tag that starts with v also makes a Release. The tag has to
+#     match the version in Cargo.toml: version 0.1.0 is tag v0.1.0.
+#
+# Only GitHub's own actions are used, and Rust is already on their machines.
+
+name: Build
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Windows
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: The tag must match the version in Cargo.toml
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          $version = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version
+          if ($env:GITHUB_REF_NAME -ne "v$version") {
+            Write-Error "The tag is $env:GITHUB_REF_NAME, but Cargo.toml says $version."
+            exit 1
+          }
+
+      # Windows reads and writes the videos. Windows 10 and 11 can do that out
+      # of the box, but on Windows Server it's an optional part.
+      - name: Windows' video support
+        run: |
+          if (Test-Path "$env:SystemRoot\System32\mfreadwrite.dll") {
+            Write-Host "Already there."
+          } else {
+            Install-WindowsFeature Server-Media-Foundation
+          }
+
+      - name: Show the toolchain
+        run: rustc --version; cargo --version
+
+      - name: Tests
+        run: cargo test --release --locked
+
+      - name: Build
+        run: cargo build --release --locked
+
+      # The names of the DLLs a program needs are in the file as plain text.
+      - name: The .exe must not need the Visual C++ runtime
+        run: |
+          $text = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes("target/release/displaypush.exe"))
+          $wants = @("VCRUNTIME140", "api-ms-win-crt", "MSVCP140") | Where-Object { $text -match $_ }
+          if ($wants) {
+            Write-Error "The .exe still needs: $($wants -join ', '). See .cargo/config.toml."
+            exit 1
+          }
+          Write-Host "Good: the C runtime is built in."
+
+      - name: Collect the files
+        run: |
+          New-Item -ItemType Directory dist | Out-Null
+          Copy-Item target/release/displaypush.exe dist/DisplayPush.exe
+          Copy-Item LICENSE dist/LICENSE.txt
+          Copy-Item THIRD-PARTY-NOTICES.txt dist/
+          (Get-FileHash dist/DisplayPush.exe).Hash
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: DisplayPush-windows
+          path: dist
+          if-no-files-found: error
+
+  release:
+    name: Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # to make the Release. The build above can't.
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: DisplayPush-windows
+          path: dist
+
+      - name: Make the Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          hash=$(sha256sum dist/DisplayPush.exe | cut -d' ' -f1)
+          printf 'Download **DisplayPush.exe** and start it. There is nothing to install.\n\nSHA-256: `%s`\n' "$hash" > notes.md
+          gh release create "$GITHUB_REF_NAME" \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "DisplayPush $GITHUB_REF_NAME" \
+            --notes-file notes.md --generate-notes --verify-tag \
+            dist/DisplayPush.exe dist/LICENSE.txt dist/THIRD-PARTY-NOTICES.txt

@@ -1,0 +1,7 @@
+# Windows: build the Microsoft C runtime into the .exe, so it runs on any PC.
+# Without this it needs vcruntime140.dll (the Visual C++ Redistributable),
+# which some PCs don't have.
+#
+# A RUSTFLAGS environment variable, if set, replaces this setting.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

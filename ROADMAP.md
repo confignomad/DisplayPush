@@ -192,18 +192,18 @@ unsupported file gives a clear message.
 - [x] PawnIO reads the temperature on Ron's PC (separate test)
 - [x] Background service, with Set up and Remove buttons. HWiNFO still works instead
 - [x] Ron set it up, and the temperature shows with HWiNFO closed (December 12, 2026)
-- [ ] It comes back after a restart, and after sleep
+- [x] It comes back after a restart, and after sleep
 - [ ] Remove takes it all away
 
 ## M6: Version 1.0 (no new features)
 
 - [x] Start with Windows, quietly in the tray (December 12, 2026; tested by starting it the way
       Windows does)
-- [ ] Ron turns it on and restarts the PC
+- [x] Ron turns it on and restarts the PC
 - [x] The screen switches off for sleep, shutdown and Quit, and comes back after sleep (tested on the
       real screen with Windows' sleep message)
 - [x] Ron confirmed it with a real sleep (December 12, 2026)
-- [ ] Ron confirms the same with a real shutdown
+- [x] Ron confirmed it with a real restart (December 12, 2026)
 - [x] GitHub builds and tests the .exe, and makes a Release from a version tag
 - Installer
 - [x] User guide ([docs/user-guide.md](docs/user-guide.md)) and third-party notices

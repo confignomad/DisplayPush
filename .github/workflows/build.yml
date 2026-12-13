@@ -101,7 +101,14 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           hash=$(sha256sum dist/DisplayPush.exe | cut -d' ' -f1)
-          printf 'Download **DisplayPush.exe** and start it. There is nothing to install.\n\nSHA-256: `%s`\n' "$hash" > notes.md
+          {
+            echo 'For 2.1" round 480x480 USB screens (hardware ID `USB\VID_1D6B&PID_0121`) on Windows 10 and 11, 64-bit.'
+            echo
+            echo 'Download **DisplayPush.exe**, put it in a folder where it can stay, and start it. There is nothing to install.'
+            echo 'Windows may warn you because the app is not signed yet: choose **More info**, then **Run anyway**.'
+            echo
+            echo "SHA-256 of DisplayPush.exe: \`$hash\`"
+          } > notes.md
           gh release create "$GITHUB_REF_NAME" \
             --repo "$GITHUB_REPOSITORY" \
             --title "DisplayPush $GITHUB_REF_NAME" \

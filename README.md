@@ -52,10 +52,13 @@ never a made-up or old number.
 
 ## Download
 
-There's no release yet. Until then, GitHub builds and tests every change: open the newest green run
-under [Actions](https://github.com/confignomad/DisplayPush/actions/workflows/build.yml) and download
-**DisplayPush-windows** at the bottom (you need to be signed in to GitHub). Unzip it and start
-`DisplayPush.exe`. There's nothing to install.
+Get `DisplayPush.exe` from the [latest release](https://github.com/confignomad/DisplayPush/releases/latest).
+There's nothing to install:
+
+1. Put it in a folder where it can stay, such as `C:\Apps\DisplayPush`.
+2. Start it. Windows may say **Windows protected your PC**, because the app isn't signed yet. Choose
+   **More info**, then **Run anyway**. The release page lists the file's SHA-256 if you want to check it.
+3. Close other programs that use the screen. Only one can use it at a time.
 
 ## Build it yourself
 

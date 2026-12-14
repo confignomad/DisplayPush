@@ -181,7 +181,14 @@ fn hello(port: &mut dyn SerialPort, log: &mut dyn FnMut(String)) -> Result<Strin
         port.clear(ClearBuffer::Input)
             .map_err(|e| format!("Can't flush input: {e}"))?;
         port.write_all(&packet)
-            .map_err(|e| format!("HELLO write failed: {e}"))?;
+            .map_err(|e| match e.kind() {
+                // It can still play its video like this (2026-12-13).
+                ErrorKind::TimedOut | ErrorKind::Other => format!(
+                    "The screen has stopped listening ({e}). Unplug it for 30 seconds. If it's inside the PC, \
+                     shut down and switch off the power supply for 30 seconds. A restart isn't enough."
+                ),
+                _ => format!("HELLO write failed: {e}"),
+            })?;
         let raw = read_reply(port)?;
         let text = printable(&raw);
         log(format!(
@@ -323,17 +330,29 @@ impl Connection {
 
     /// Asks for status. Fails if the screen is gone.
     pub fn ping(&mut self) -> Result<String, String> {
-        // Now and then the screen ignores one request, then answers the next
-        // (seen on the real screen, 2026-12-12). One miss isn't a lost screen.
+        // The screen misses a request that comes about 3 seconds after the last
+        // one, then answers the next. `PING` in pusher.rs avoids that, but a
+        // busy PC can still be late. One miss isn't a lost screen.
         for _ in 0..STATUS_TRIES {
             self.write(&pad_command(&QUERY_STATUS))?;
+            #[cfg(test)]
+            let asked = Instant::now();
             let reply = printable(&read_until_quiet(self.port.as_mut(), READ_TIMEOUT, STATUS_REPLY_MAX)?);
+            #[cfg(test)]
+            trace::reply(&reply, asked.elapsed());
             if !reply.is_empty() {
                 return Ok(reply);
             }
             self.ignored += 1;
         }
         Err(String::from("the screen stopped answering"))
+    }
+
+    /// One status question, and the answer if it comes within `wait`.
+    #[cfg(test)]
+    pub fn ask_once(&mut self, wait: Duration) -> Result<String, String> {
+        self.write(&pad_command(&QUERY_STATUS))?;
+        self.listen(wait)
     }
 
     /// Sends one full 480x480 RGB frame. Returns the screen's two replies.
@@ -418,6 +437,8 @@ impl Connection {
     }
 
     fn write(&mut self, bytes: &[u8]) -> Result<(), String> {
+        #[cfg(test)]
+        trace::sent(bytes);
         // Smaller writes, so each one gets its own timeout.
         let start = Instant::now();
         for part in bytes.chunks(self.write_size) {
@@ -427,6 +448,65 @@ impl Connection {
         }
         self.write_time += start.elapsed();
         Ok(())
+    }
+}
+
+/// What went back and forth, for the long test.
+#[cfg(test)]
+pub mod trace {
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    #[derive(Default)]
+    struct Trace {
+        recent: VecDeque<String>,
+        bytes: usize,
+        ignored: u32,
+        slowest: Duration,
+        status: String,
+    }
+
+    static TRACE: Mutex<Option<Trace>> = Mutex::new(None);
+
+    fn note(line: String, change: impl FnOnce(&mut Trace)) {
+        let mut held = TRACE.lock().unwrap();
+        let t = held.get_or_insert_default();
+        change(t);
+        t.recent.push_back(line);
+        if t.recent.len() > 40 {
+            t.recent.pop_front();
+        }
+    }
+
+    pub fn sent(bytes: &[u8]) {
+        let start = &bytes[..bytes.len().min(20)];
+        note(format!("  > {} bytes {start:02x?}", bytes.len()), |t| t.bytes += bytes.len());
+    }
+
+    pub fn reply(text: &str, took: Duration) {
+        note(format!("  < {text:?} after {} ms", took.as_millis()), |t| {
+            t.ignored += u32::from(text.is_empty());
+            t.slowest = t.slowest.max(took);
+            t.status = text.into();
+        });
+    }
+
+    pub fn recent() -> String {
+        let held = TRACE.lock().unwrap();
+        held.iter().flat_map(|t| &t.recent).cloned().collect::<Vec<_>>().join("\n")
+    }
+
+    /// Since the last call.
+    pub fn minute() -> String {
+        let mut held = TRACE.lock().unwrap();
+        let t = held.get_or_insert_default();
+        let text = format!(
+            "{} KB, {} ignored, slowest reply {} ms, {:?}",
+            t.bytes / 1000, t.ignored, t.slowest.as_millis(), t.status
+        );
+        (t.bytes, t.ignored, t.slowest) = (0, 0, Duration::ZERO);
+        text
     }
 }
 

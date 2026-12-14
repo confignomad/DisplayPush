@@ -5,7 +5,8 @@
 #     bottom of the run page, under Artifacts. Actions > Build > Run workflow
 #     does the same by hand.
 #   - Pushing a tag that starts with v also makes a Release. The tag has to
-#     match the version in Cargo.toml: version 0.1.0 is tag v0.1.0.
+#     match the version in Cargo.toml: version 0.1.0 is tag v0.1.0. Its notes
+#     start with WHATS-NEW.md, so rewrite that file for each version.
 #
 # Only GitHub's own actions are used, and Rust is already on their machines.
 
@@ -91,6 +92,8 @@ jobs:
     permissions:
       contents: write # to make the Release. The build above can't.
     steps:
+      - uses: actions/checkout@v7
+
       - uses: actions/download-artifact@v8
         with:
           name: DisplayPush-windows
@@ -102,6 +105,10 @@ jobs:
         run: |
           hash=$(sha256sum dist/DisplayPush.exe | cut -d' ' -f1)
           {
+            cat WHATS-NEW.md
+            echo
+            echo '## Download'
+            echo
             echo 'For 2.1" round 480x480 USB screens (hardware ID `USB\VID_1D6B&PID_0121`) on Windows 10 and 11, 64-bit.'
             echo
             echo 'Download **DisplayPush.exe**, put it in a folder where it can stay, and start it. There is nothing to install.'

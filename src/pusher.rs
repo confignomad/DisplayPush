@@ -20,8 +20,12 @@ const FRAME_QUEUE_SIZE: usize = 1;
 const FRAME_INTERVAL: Duration = Duration::from_secs(1);
 const TICK: Duration = Duration::from_millis(50);
 const RETRY: Duration = Duration::from_secs(2);
-/// With nothing new to draw, ping this often to notice an unplugged screen.
-const PING: Duration = Duration::from_secs(3);
+/// With nothing new to send, ping this often, so the line is never quiet for
+/// long. After about 3 seconds of quiet, and every 3 after that, the screen
+/// misses whatever arrives in that moment (2 s to 2.95 s: no misses, 3 s: all
+/// missed, with pictures and videos). After many misses it locked up until its
+/// power was cut. Measured on the real screen, 2026-12-13.
+const PING: Duration = Duration::from_secs(1);
 /// A playing video that shows no new pictures this long has stopped.
 const STALLED: Duration = Duration::from_secs(6);
 
@@ -606,6 +610,103 @@ mod tests {
         }
         p.stop_and_wait(Duration::from_secs(5));
         println!("10 min idle: no disconnects. {}", p.status().message);
+    }
+
+    /// Asks for status after different quiet times, with a picture and then with
+    /// a video, to find when the screen misses a question. Needs the real screen:
+    /// `DP_THEME="My theme" cargo test --release quiet_gaps -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn measures_quiet_gaps() {
+        let var = |name: &str| std::env::var(name).ok();
+        let folder = std::path::PathBuf::from(var("APPDATA").unwrap()).join("DisplayPush");
+        let (themes, _) = crate::panel::load_list(&folder.join("themes.json"));
+        let wanted = var("DP_THEME").expect("set DP_THEME");
+        let theme = themes.into_iter().find(|t| t.name == wanted).expect("no such theme");
+        let cfg = AppConfig::default();
+        let data = Sensors::start().read();
+        let p = Pusher::new(Sensors::start());
+        p.lock().scene = Some((theme.clone(), cfg.clone()));
+        p.lock().status.mode = Mode::Single; // "wanted", without drawing
+        p.lock().asleep = false;
+        let video = ForScreen::of(&theme, &cfg).expect("the theme has no video");
+        let mut c = serial::connect(&mut |line| println!("{line}")).unwrap();
+        c.set_brightness(cfg.brightness).unwrap();
+        for with_video in [false, true] {
+            if with_video {
+                let name = p.store_video(&mut c, &video, &video.key(), &|_| {}).unwrap().unwrap();
+                c.play_video(&name).unwrap();
+                std::thread::sleep(Duration::from_millis(500));
+                c.start_overlay(&Renderer::new().render_over(&theme, &cfg, &data)).unwrap();
+            } else {
+                c.send_frame(&Renderer::new().render(&theme, &cfg, &data)).unwrap();
+            }
+            for gap in [1000, 2700, 2800, 2900, 2950, 3000, 3050, 3100, 3200, 3500, 6000, 6050, 9000] {
+                let mut missed = 0;
+                for _ in 0..5 {
+                    std::thread::sleep(Duration::from_millis(gap));
+                    if c.ask_once(Duration::from_millis(500)).unwrap().is_empty() {
+                        missed += 1;
+                        let next = c.ask_once(Duration::from_millis(500)).unwrap();
+                        assert!(!next.is_empty(), "missed two in a row");
+                    }
+                }
+                println!("video: {with_video}, {gap} ms quiet: {missed} of 5 missed");
+            }
+        }
+        c.switch_off().unwrap();
+    }
+
+    /// Needs the real screen and a lot of time. Shows one of your own themes
+    /// and reports every minute. Fails if the connection drops even once. `DP_DELAY`
+    /// is the extra delay in milliseconds:
+    /// `DP_THEME="My theme" DP_MINUTES=120 cargo test --release for_hours -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn runs_for_hours() {
+        let var = |name: &str| std::env::var(name).ok();
+        let folder = std::path::PathBuf::from(var("APPDATA").unwrap()).join("DisplayPush");
+        let (themes, _) = crate::panel::load_list(&folder.join("themes.json"));
+        let wanted = var("DP_THEME").expect("set DP_THEME");
+        let theme = themes.into_iter().find(|t| t.name == wanted).expect("no such theme");
+        let minutes: u64 = var("DP_MINUTES").map_or(120, |m| m.parse().unwrap());
+        let extra_delay_ms = var("DP_DELAY").map_or(0, |d| d.parse().unwrap());
+        let cfg = AppConfig { extra_delay_ms, fahrenheit: true, ..AppConfig::default() };
+        let p = Pusher::new(Sensors::start());
+        p.set_scene(&theme, &cfg);
+        p.start();
+        let start = Instant::now();
+        let (mut last, mut minute, mut lost, mut drops) = (String::new(), 0, None, 0);
+        while start.elapsed() < Duration::from_secs(minutes * 60) {
+            let s = p.status();
+            let at = start.elapsed().as_secs();
+            if s.message != last {
+                last = s.message.clone();
+                println!("{at:6}s {} updates: {last}", s.frames_sent);
+            }
+            if last.starts_with("Lost") {
+                if lost.is_none() {
+                    drops += 1;
+                    println!("last exchanges:\n{}", serial::trace::recent());
+                }
+                lost.get_or_insert(Instant::now());
+            } else if s.link.is_some() {
+                lost = None;
+            }
+            assert!(lost.is_none_or(|t| t.elapsed().as_secs() < 120), "didn't come back");
+            if at / 60 > minute {
+                minute = at / 60;
+                println!(
+                    "{minute:4} min: {} updates, connected: {}, {}",
+                    s.frames_sent,
+                    s.link.is_some(),
+                    serial::trace::minute()
+                );
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        p.sleep(Duration::from_secs(5)); // switches the screen off
+        assert_eq!(drops, 0, "the connection dropped");
     }
 
     /// Needs the real screen: `cargo test --release photo -- --ignored --nocapture`

@@ -1,6 +1,6 @@
 [package]
 name = "displaypush"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 description = "Shows live PC stats on a small round USB screen"
 authors = ["Ron Staples"]

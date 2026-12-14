@@ -111,6 +111,11 @@ stay open, and we didn't have to write a driver of our own, where one bug can cr
 
 DisplayPush isn't affiliated with HWiNFO or PawnIO.
 
+## How it was tested
+
+[How DisplayPush was designed and tested](TESTING.md) covers the 80 automatic tests, the hours on a real screen,
+the bugs we found and fixed, and what hasn't been tested yet.
+
 ## Known limits
 
 - One video per theme, as the background, up to 15 seconds and without sound.
